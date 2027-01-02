@@ -220,18 +220,43 @@ class MediaServerClient {
         server.copy(lastPingMs = pingMs, movieCount = movies, seriesCount = series, episodeCount = episodes)
     }
 
-    suspend fun fetchViews(server: MediaServerConfig): List<MediaLibraryView> = withContext(Dispatchers.IO) {
+    data class ViewsFetchResult(
+        val views: List<MediaLibraryView>,
+        val success: Boolean,
+        val httpCode: Int = 200,
+        val errorMessage: String? = null
+    )
+
+    private fun includeItemTypesForView(collectionType: String?): String = when (collectionType?.lowercase(Locale.US)) {
+        "boxsets" -> "BoxSet"
+        "homevideos" -> "Video,Movie,Series"
+        else -> "Movie,Series"
+    }
+
+    suspend fun fetchViewsResult(server: MediaServerConfig): ViewsFetchResult = withContext(Dispatchers.IO) {
         if (server.protocol == ServerProtocol.FEINIU) {
-            return@withContext feiniuClient.fetchViews(server)
+            return@withContext runCatching {
+                ViewsFetchResult(feiniuClient.fetchViews(server), success = true)
+            }.getOrElse {
+                ViewsFetchResult(emptyList(), success = false, httpCode = -1, errorMessage = it.message)
+            }
         }
         val req = Request.Builder().url("${server.effectiveBaseUrl()}/Users/${server.userId}/Views").apply {
             applyAuth(this, server)
         }.get().build()
         runCatching {
             client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return@use emptyList()
-                val items = JSONObject(resp.body?.string().orEmpty()).optJSONArray("Items") ?: return@use emptyList()
-                buildList {
+                if (!resp.isSuccessful) {
+                    return@use ViewsFetchResult(
+                        views = emptyList(),
+                        success = false,
+                        httpCode = resp.code,
+                        errorMessage = "HTTP ${resp.code}"
+                    )
+                }
+                val items = JSONObject(resp.body?.string().orEmpty()).optJSONArray("Items")
+                    ?: return@use ViewsFetchResult(emptyList(), success = true, httpCode = resp.code)
+                val list = buildList {
                     for (i in 0 until items.length()) {
                         val o = items.getJSONObject(i)
                         val id = o.optString("Id")
@@ -246,9 +271,14 @@ class MediaServerClient {
                         )
                     }
                 }
+                ViewsFetchResult(list, success = true, httpCode = resp.code)
             }
-        }.getOrDefault(emptyList())
+        }.getOrElse {
+            ViewsFetchResult(emptyList(), success = false, httpCode = -1, errorMessage = it.message)
+        }
     }
+
+    suspend fun fetchViews(server: MediaServerConfig): List<MediaLibraryView> = fetchViewsResult(server).views
 
     private fun normalizeLatestItem(server: MediaServerConfig, o: JSONObject): MediaItem? {
         val parsed = parseMediaItem(server, o, includeDetails = false) ?: return null
@@ -273,7 +303,12 @@ class MediaServerClient {
                 logoUrl = parentLogoTag?.let { imageUrl(server, sid, "Logo", 720, quality = 88, tag = it, format = "webp") } ?: parsed.logoUrl
             )
         }
-        return if (parsed.type.equals("Movie", ignoreCase = true) || parsed.type.equals("Series", ignoreCase = true)) {
+        return if (
+            parsed.type.equals("Movie", ignoreCase = true) ||
+            parsed.type.equals("Series", ignoreCase = true) ||
+            parsed.type.equals("BoxSet", ignoreCase = true) ||
+            parsed.type.equals("Video", ignoreCase = true)
+        ) {
             parsed
         } else {
             null
@@ -345,7 +380,8 @@ class MediaServerClient {
                 val res = feiniuClient.fetchItemsInView(server, view.id, limit = limit, startIndex = 0)
                 return@withContext MediaLibraryShelf(view, res.totalCount, res.items)
             }
-            val first = fetchItemsInView(server, view.id, LibrarySortMode.DATE_LAST_CONTENT_ADDED, LibrarySortOrder.DESCENDING, limit = limit)
+            val includeTypes = includeItemTypesForView(view.collectionType)
+            val first = fetchItemsInView(server, view.id, LibrarySortMode.DATE_LAST_CONTENT_ADDED, LibrarySortOrder.DESCENDING, limit = limit, collectionType = view.collectionType)
             if (first.items.isNotEmpty()) return@withContext MediaLibraryShelf(view, first.totalCount, enrichSeriesEpisodeCounts(server, first.items))
             val fields = "Overview,Genres,OfficialRating,ProductionYear,ImageTags,CommunityRating,ChildCount,RecursiveItemCount,ProviderIds,Status,UserData"
             val latestUrl = "${server.effectiveBaseUrl()}/Users/${server.userId}/Items/Latest" +
@@ -359,7 +395,7 @@ class MediaServerClient {
             }.getOrDefault(emptyList())
 
             val countUrl = "${server.effectiveBaseUrl()}/Users/${server.userId}/Items" +
-                "?ParentId=${view.id}&IncludeItemTypes=Movie,Series&Recursive=true&Limit=0&EnableTotalRecordCount=true"
+                "?ParentId=${view.id}&IncludeItemTypes=$includeTypes&Recursive=true&Limit=0&EnableTotalRecordCount=true"
             val exactTotal = runCatching {
                 val req = Request.Builder().url(countUrl).apply { applyAuth(this, server) }.get().build()
                 client.newCall(req).execute().use { resp ->
@@ -378,7 +414,7 @@ class MediaServerClient {
             }
 
             val fallbackUrl = "${server.effectiveBaseUrl()}/Users/${server.userId}/Items" +
-                "?ParentId=${view.id}&IncludeItemTypes=Movie,Series&Recursive=true" +
+                "?ParentId=${view.id}&IncludeItemTypes=$includeTypes&Recursive=true" +
                 "&SortBy=DateLastContentAdded,DateCreated&SortOrder=Descending&Limit=$limit&EnableUserData=true&Fields=$fields"
             val req = Request.Builder().url(fallbackUrl).apply { applyAuth(this, server) }.get().build()
             runCatching {
@@ -1003,7 +1039,8 @@ class MediaServerClient {
         sortOrder: LibrarySortOrder = sortMode.defaultOrder,
         searchTerm: String = "",
         startIndex: Int = 0,
-        limit: Int = 120
+        limit: Int = 120,
+        collectionType: String = ""
     ): PagedMediaResult = withContext(Dispatchers.IO) {
         if (server.protocol == ServerProtocol.FEINIU) {
             if (searchTerm.isNotBlank()) {
@@ -1020,8 +1057,9 @@ class MediaServerClient {
         } else {
             "&SortBy=${sortMode.sortBy}&SortOrder=${sortOrder.apiValue}"
         }
+        val includeTypes = includeItemTypesForView(collectionType)
         val url = "${server.effectiveBaseUrl()}/Users/${server.userId}/Items" +
-            "?ParentId=$parentId&IncludeItemTypes=Movie,Series&Recursive=true" +
+            "?ParentId=$parentId&IncludeItemTypes=$includeTypes&Recursive=true" +
             sortParam +
             "&StartIndex=$startIndex&Limit=$limit$searchParam" +
             "&EnableUserData=true&Fields=Overview,Genres,OfficialRating,ImageTags,CommunityRating,ProductionYear,RecursiveItemCount,ProviderIds,Status,UserData"

@@ -341,7 +341,7 @@ private data class SkipUndoState(
  */
 private class PrismVideoContainer(
     context: Context,
-    assHandler: AssHandler,
+    private var assHandler: AssHandler,
     private val onAttachSurface: (Surface, Int, Int) -> Unit,
     private val onResizeSurface: (Int, Int) -> Unit,
     private val onDetachSurface: () -> Unit,
@@ -350,7 +350,7 @@ private class PrismVideoContainer(
 ) : FrameLayout(context) {
     val surfaceView: SurfaceView = SurfaceView(context)
     val textureView: TextureView = TextureView(context)
-    val assSubtitleView: AssSubtitleView = AssSubtitleView(context, assHandler)
+    private var assSubtitleView = AssSubtitleView(context, assHandler)
     private var lastReportedAssW: Int = 0
     private var lastReportedAssH: Int = 0
 
@@ -425,6 +425,18 @@ private class PrismVideoContainer(
 
             override fun onSurfaceTextureUpdated(st: SurfaceTexture) = Unit
         }
+    }
+
+    // 片源解析期间视频容器可能已经挂载，切换渲染方式只替换字幕层。
+    fun bindAssHandler(handler: AssHandler) {
+        if (assHandler === handler) return
+        val params = assSubtitleView.layoutParams
+        removeView(assSubtitleView)
+        assHandler = handler
+        assSubtitleView = AssSubtitleView(context, handler).apply { visibility = View.GONE }
+        addView(assSubtitleView, params)
+        lastReportedAssW = 0
+        lastReportedAssH = 0
     }
 
     private fun releaseOwnedTextureSurface() {
@@ -1304,6 +1316,7 @@ fun PlayerScreen(
         }
     }
 
+    val assHandler by controller.media3Engine.activeAssHandler.collectAsState()
     val hasActiveAssTrack by controller.media3Engine.hasActiveAssTrack.collectAsState()
     val useContainerAspect = activeEngineType == EngineType.MEDIA3 && !state.gpuScalesVideo
     val glassEnabled = com.prism.player.ui.components.LocalGlassOptions.current.enabled
@@ -1320,7 +1333,7 @@ fun PlayerScreen(
             factory = { ctx ->
                 PrismVideoContainer(
                     context = ctx,
-                    assHandler = controller.media3Engine.assHandler,
+                    assHandler = assHandler,
                     onAttachSurface = { surf, w, h -> controller.attachSurface(surf, w, h) },
                     onResizeSurface = { w, h -> controller.resizeSurface(w, h) },
                     onDetachSurface = { controller.detachSurface() },
@@ -1334,6 +1347,7 @@ fun PlayerScreen(
                 )
             },
             update = { container ->
+                container.bindAssHandler(assHandler)
                 container.updateAspect(
                     cropPillars = cropPillars,
                     useContainerAspect = useContainerAspect,
@@ -3833,100 +3847,12 @@ fun PlayerScreen(
                         Icon(Icons.Rounded.Close, "关闭选集", tint = Color.White, modifier = Modifier.size(16.dp))
                     }
                 }
-                val isTabletEpGrid = settings.tabletMode && LocalConfiguration.current.screenWidthDp >= 600
-                if (isTabletEpGrid) {
-                    val epGridCols = if (LocalConfiguration.current.screenWidthDp >= 840) 4 else 3
-                    val epGridState = androidx.compose.foundation.lazy.grid.rememberLazyGridState(
-                        initialFirstVisibleItemIndex = currentPlaylistIdx.coerceAtLeast(0)
-                    )
-                    androidx.compose.foundation.lazy.grid.LazyVerticalGrid(
-                        columns = androidx.compose.foundation.lazy.grid.GridCells.Fixed(epGridCols),
-                        state = epGridState,
-                        contentPadding = PaddingValues(horizontal = 24.dp, vertical = 4.dp),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(12.dp),
-                        modifier = Modifier.fillMaxWidth().heightIn(max = 270.dp)
-                    ) {
-                        items(playlist.size, key = { playlist[it].id }) { idx ->
-                            val ep = playlist[idx]
-                            val isCur = ep.id == state.currentSource?.mediaItemId
-                            val covers = remember(ep) {
-                                listOf(ep.primaryUrl, ep.episodeBackdrop, ep.seasonPoster, ep.seriesPoster, ep.backdropUrl)
-                                    .filter { it.isNotBlank() }.distinct()
-                            }
-                            var coverIndex by remember(covers) { mutableIntStateOf(0) }
-                            val thumbUrl = covers.getOrNull(coverIndex)
-                            val epNum = ep.episodeNumber ?: (idx + 1)
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable {
-                                        playEpFn?.invoke(ep)
-                                        menuPage = null
-                                    },
-                                verticalArrangement = Arrangement.spacedBy(5.dp)
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .aspectRatio(16f / 9f)
-                                        .clip(RoundedCornerShape(10.dp))
-                                        .background(Color(0xFF1A1F2B))
-                                        .border(
-                                            width = if (isCur) 1.8.dp else 0.7.dp,
-                                            color = if (isCur) Color(0xFF60A5FA) else Color.White.copy(alpha = 0.16f),
-                                            shape = RoundedCornerShape(10.dp)
-                                        )
-                                ) {
-                                    if (!thumbUrl.isNullOrBlank()) {
-                                        AsyncImage(
-                                            model = thumbUrl,
-                                            contentDescription = ep.name,
-                                            contentScale = ContentScale.Crop,
-                                            onError = { if (coverIndex < covers.lastIndex) coverIndex++ },
-                                            modifier = Modifier.fillMaxSize()
-                                        )
-                                    }
-                                    Box(
-                                        modifier = Modifier
-                                            .align(Alignment.BottomStart)
-                                            .padding(6.dp)
-                                            .clip(RoundedCornerShape(6.dp))
-                                            .background(if (isCur) Color(0xFF2563EB) else Color.Black.copy(alpha = 0.62f))
-                                            .padding(horizontal = 6.dp, vertical = 2.dp)
-                                    ) {
-                                        Text(
-                                            text = if (isCur) "正在播放 · 第${epNum}集" else "第${epNum}集",
-                                            color = Color.White,
-                                            fontSize = 10.sp,
-                                            fontWeight = FontWeight.SemiBold
-                                        )
-                                    }
-                                    if (ep.progress > 0f && !ep.isPlayed) {
-                                        Box(
-                                            modifier = Modifier
-                                                .align(Alignment.BottomStart)
-                                                .fillMaxWidth(ep.progress.coerceIn(0f, 1f))
-                                                .height(2.5.dp)
-                                                .background(Color(0xFF60A5FA))
-                                        )
-                                    }
-                                }
-                                Text(
-                                    text = ep.name.ifBlank { "第 $epNum 集" },
-                                    color = if (isCur) Color(0xFF93C5FD) else Color.White.copy(alpha = 0.90f),
-                                    fontSize = 12.sp,
-                                    fontWeight = if (isCur) FontWeight.SemiBold else FontWeight.Normal,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                        }
-                    }
-                } else LazyRow(
+                val isWideEpStrip = settings.tabletMode && LocalConfiguration.current.screenWidthDp >= 600
+                val cardWidth = if (isWideEpStrip) 208.dp else 160.dp
+                LazyRow(
                     state = epRowState,
-                    contentPadding = PaddingValues(horizontal = 24.dp),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    contentPadding = PaddingValues(horizontal = 24.dp, vertical = 2.dp),
+                    horizontalArrangement = Arrangement.spacedBy(if (isWideEpStrip) 14.dp else 12.dp)
                 ) {
                     items(playlist.size, key = { playlist[it].id }) { idx ->
                         val ep = playlist[idx]
@@ -3940,23 +3866,25 @@ fun PlayerScreen(
                         val epNum = ep.episodeNumber ?: (idx + 1)
                         Column(
                             modifier = Modifier
-                                .width(156.dp)
+                                .width(cardWidth)
+                                .clip(RoundedCornerShape(10.dp))
                                 .clickable {
                                     playEpFn?.invoke(ep)
                                     menuPage = null
-                                },
+                                }
+                                .padding(vertical = 2.dp),
                             verticalArrangement = Arrangement.spacedBy(5.dp)
                         ) {
                             Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .height(88.dp)
-                                    .clip(RoundedCornerShape(10.dp))
+                                    .aspectRatio(16f / 9f)
+                                    .clip(RoundedCornerShape(9.dp))
                                     .background(Color(0xFF1A1E28))
                                     .border(
                                         width = if (isCur) 2.dp else 0.7.dp,
-                                        color = if (isCur) Color.White else Color.White.copy(alpha = 0.18f),
-                                        shape = RoundedCornerShape(10.dp)
+                                        color = if (isCur) Color(0xFF60A5FA) else Color.White.copy(alpha = 0.18f),
+                                        shape = RoundedCornerShape(9.dp)
                                     )
                             ) {
                                 Text(
@@ -3983,10 +3911,10 @@ fun PlayerScreen(
                                             .align(Alignment.TopStart)
                                             .padding(6.dp)
                                             .clip(CircleShape)
-                                            .background(Color.White)
-                                            .padding(horizontal = 6.dp, vertical = 1.5.dp)
+                                            .background(Color(0xFF2563EB))
+                                            .padding(horizontal = 7.dp, vertical = 2.dp)
                                     ) {
-                                        Text("播放中", color = Color(0xFF0E0E10), fontSize = 9.5.sp, fontWeight = FontWeight.Bold)
+                                        Text("正在播放", color = Color.White, fontSize = 9.5.sp, fontWeight = FontWeight.Bold)
                                     }
                                 }
                                 if (ep.progress > 0.02f) {
@@ -4001,23 +3929,23 @@ fun PlayerScreen(
                                             modifier = Modifier
                                                 .fillMaxHeight()
                                                 .fillMaxWidth(ep.progress.coerceIn(0f, 1f))
-                                                .background(Color.White)
+                                                .background(if (isCur) Color(0xFF60A5FA) else Color.White)
                                         )
                                     }
                                 }
                             }
                             Text(
                                 text = "第 $epNum 集",
-                                color = if (isCur) Color.White else Color.White.copy(alpha = 0.92f),
-                                fontSize = 12.sp,
+                                color = if (isCur) Color(0xFF93C5FD) else Color.White.copy(alpha = 0.92f),
+                                fontSize = if (isWideEpStrip) 12.5.sp else 12.sp,
                                 fontWeight = if (isCur) FontWeight.Bold else FontWeight.Medium,
                                 maxLines = 1
                             )
                             if (ep.name.isNotBlank()) {
                                 Text(
                                     text = ep.name,
-                                    color = Color.White.copy(alpha = 0.62f),
-                                    fontSize = 10.5.sp,
+                                    color = if (isCur) Color.White.copy(alpha = 0.88f) else Color.White.copy(alpha = 0.62f),
+                                    fontSize = if (isWideEpStrip) 11.sp else 10.5.sp,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )

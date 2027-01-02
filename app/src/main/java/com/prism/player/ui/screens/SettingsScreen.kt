@@ -138,6 +138,7 @@ import com.prism.player.core.player.ResumeSeekMode
 import com.prism.player.core.player.ToneMappingMode
 import com.prism.player.core.player.VoPreset
 import com.prism.player.core.server.MediaServerConfig
+import com.prism.player.core.settings.AssRenderMode
 import com.prism.player.core.settings.BadgePackStyle
 import com.prism.player.core.settings.DanmakuArea
 import com.prism.player.core.settings.EnginePreference
@@ -175,7 +176,7 @@ enum class SettingsCategory(
     HOME_LIBRARY("首页与媒体库", Icons.Rounded.Home, Color(0xFF3B82F6), "首页 海报 列数 评分角标 Hero 继续观看 域名 豆瓣 TMDB"),
     PLAYBACK_CONTROLS("播放与手势", Icons.Rounded.PlayCircleOutline, Color(0xFF10B981), "快进 快退 双击 长按 手势 倍速 连播 后台 画中画 方向"),
     PLAYBACK_KERNEL("内核与解码", Icons.Rounded.Settings, Color(0xFF526581), "内核 libmpv ExoPlayer 解码 hwdec DV HDR HDR10 基础层 回退 P7 P8 杜比映射 色调映射 超分 Anime4K 补帧 插帧 降混 立体声 缓冲 定位 跳转 精确 续播 ISO HUD"),
-    SUBTITLE_AUDIO("字幕与音轨", Icons.Rounded.Subtitles, Color(0xFF06B6D4), "字幕 音轨 语言 记忆 字号 ASS"),
+    SUBTITLE_AUDIO("字幕与音轨", Icons.Rounded.Subtitles, Color(0xFF06B6D4), "字幕 音轨 语言 记忆 字号 ASS 字幕渲染方式 Canvas OpenGL ExoPlayer"),
     SKIP_SEGMENTS("片头片尾", Icons.Rounded.SkipNext, Color(0xFFF59E0B), "片头 片尾 跳过 TODB TheIntroDB MediaSegments"),
     DANMAKU("弹幕", Icons.Rounded.ChatBubbleOutline, Color(0xFFEC4899), "弹幕 弹弹play 字号 透明度 速度 区域 滚动 过滤 屏蔽词 弹幕源 API 时间偏移 排版 行数 描边 阴影 彩色 粗体 行间距"),
     AGGREGATION("线路与跨服聚合", Icons.Rounded.Hub, Color(0xFF6366F1), "跨服 聚合 资源版本 选源 策略 分辨率 码率 杜比视界 服务器"),
@@ -1651,6 +1652,13 @@ private fun SettingsSubPage(
                             SettingSwitchRow("启用内嵌字幕", "加载 MKV / MP4 / 原盘内封字幕轨", settings.enableEmbeddedSubtitles) { v ->
                                 onUpdateSettings { it.copy(enableEmbeddedSubtitles = v) }
                             }
+                            SettingRowDivider()
+                            SettingDropdownRow(
+                                title = "ASS 字幕渲染方式",
+                                subtitle = "仅影响 ExoPlayer（Media3），切换后下次播放生效",
+                                selectedLabel = settings.assRenderMode.label,
+                                options = AssRenderMode.entries.map { Triple(it, it.label, it.description) }
+                            ) { mode -> onUpdateSettings { it.copy(assRenderMode = mode) } }
                             SettingRowDivider()
                             SettingSwitchRow("按剧集自动记忆音轨与字幕", "切换剧集后自动恢复上次选中的语言", settings.rememberSeriesTracks) { v ->
                                 onUpdateSettings { it.copy(rememberSeriesTracks = v) }

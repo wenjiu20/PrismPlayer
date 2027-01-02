@@ -81,6 +81,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import com.kyant.backdrop.backdrops.layerBackdrop
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
+import com.prism.player.core.player.AssSurfaceSizeLogic
 import com.prism.player.core.player.DualEngineController
 import com.prism.player.core.player.EngineType
 import com.prism.player.core.player.HwdecMode
@@ -373,7 +374,17 @@ private fun PrismApp(
     val settings by prefs.settings.collectAsStateWithLifecycle()
     val inPipMode by pipModeFlow.collectAsStateWithLifecycle()
 
-    val controller = remember { DualEngineController() }
+    val controller = remember(activity) {
+        DualEngineController {
+            // 取播放窗口所在屏幕的当前模式，分屏和画中画不改变屏幕像素上限。
+            val mode = activity.window.decorView.display?.mode
+            val metrics = activity.resources.displayMetrics
+            AssSurfaceSizeLogic.renderPixelLimit(
+                mode?.physicalWidth ?: metrics.widthPixels,
+                mode?.physicalHeight ?: metrics.heightPixels
+            )
+        }
+    }
     val frameCapturer = remember { PlaybackFrameCapturer() }
     val serverStore = remember { MediaServerStore(activity.applicationContext) }
     val trackPrefs = remember { SeriesTrackPrefs(activity.applicationContext) }
@@ -435,6 +446,7 @@ private fun PrismApp(
         settings.preferredSubLang,
         settings.subFontScale,
         settings.fitBitmapSubs,
+        settings.assRenderMode,
         settings.subAssOverride,
         settings.enableExternalSubtitles,
         settings.enableEmbeddedSubtitles,

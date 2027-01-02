@@ -51,6 +51,11 @@ enum class EnginePreference(val label: String, val description: String) {
     MPV("MPV (libmpv)", "蓝光原盘 ISO 直通、多轨、ASS 特效字幕与杜比 P5 软解全能引擎")
 }
 
+enum class AssRenderMode(val label: String, val description: String) {
+    CANVAS("Canvas（默认）", "使用 Android 画布绘制 ASS 字幕"),
+    OPEN_GL("OpenGL", "使用 GPU 叠加 ASS 字幕，显示异常时可切回 Canvas")
+}
+
 enum class SkipBehavior(val label: String) {
     SHOW_BUTTON("仅显示跳过按钮"),
     AUTO_SKIP("自动跳过片头/片尾")
@@ -172,6 +177,7 @@ data class PrismSettings(
     val enableEmbeddedSubtitles: Boolean = true,
     val subFontScale: Float = 1.0f,
     val fitBitmapSubs: Boolean = true,
+    val assRenderMode: AssRenderMode = AssRenderMode.CANVAS,
     val subAssOverride: Boolean = false,
     val subTextColorHex: String = "#FFFFFF",
     val subBgColorHex: String = "#00000000",
@@ -339,6 +345,7 @@ class PrismPreferences(context: Context) {
             put("enableEmbeddedSubtitles", s.enableEmbeddedSubtitles)
             put("subFontScale", s.subFontScale.toDouble())
             put("fitBitmapSubs", s.fitBitmapSubs)
+            put("assRenderMode", s.assRenderMode.name)
             put("subAssOverride", s.subAssOverride)
             put("subTextColorHex", s.subTextColorHex)
             put("subBgColorHex", s.subBgColorHex)
@@ -489,6 +496,7 @@ class PrismPreferences(context: Context) {
             enableEmbeddedSubtitles = obj.optBoolean("enableEmbeddedSubtitles", cur.enableEmbeddedSubtitles),
             subFontScale = obj.optDouble("subFontScale", cur.subFontScale.toDouble()).toFloat().coerceIn(0.6f, 1.8f),
             fitBitmapSubs = obj.optBoolean("fitBitmapSubs", cur.fitBitmapSubs),
+            assRenderMode = enumOrDefault(obj.optString("assRenderMode", cur.assRenderMode.name), cur.assRenderMode),
             subAssOverride = obj.optBoolean("subAssOverride", cur.subAssOverride),
             subTextColorHex = obj.optString("subTextColorHex", cur.subTextColorHex),
             subBgColorHex = obj.optString("subBgColorHex", cur.subBgColorHex),
@@ -682,6 +690,7 @@ class PrismPreferences(context: Context) {
             enableEmbeddedSubtitles = prefs.getBoolean("enable_emb_subs", true),
             subFontScale = prefs.getFloat("sub_font_scale", 1.0f).coerceIn(0.6f, 1.8f),
             fitBitmapSubs = prefs.getBoolean("fit_bitmap_subs", true),
+            assRenderMode = enumOrDefault(prefs.getString("ass_render_mode", null), AssRenderMode.CANVAS),
             subAssOverride = prefs.getBoolean("sub_ass_override", false),
             subTextColorHex = prefs.getString("sub_text_color", "#FFFFFF").orEmpty().ifBlank { "#FFFFFF" },
             subBgColorHex = prefs.getString("sub_bg_color", "#00000000").orEmpty().ifBlank { "#00000000" },
@@ -828,6 +837,7 @@ class PrismPreferences(context: Context) {
             .putBoolean("enable_emb_subs", s.enableEmbeddedSubtitles)
             .putFloat("sub_font_scale", s.subFontScale.coerceIn(0.6f, 1.8f))
             .putBoolean("fit_bitmap_subs", s.fitBitmapSubs)
+            .putString("ass_render_mode", s.assRenderMode.name)
             .putBoolean("sub_ass_override", s.subAssOverride)
             .putString("sub_text_color", s.subTextColorHex)
             .putString("sub_bg_color", s.subBgColorHex)

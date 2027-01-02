@@ -384,11 +384,17 @@ fun ContainerTransformStackItem(
                     val closeSpec: androidx.compose.animation.core.AnimationSpec<Float> = when {
                         fromSearch -> spring(dampingRatio = 0.96f, stiffness = 360f)
                         isHeroOrigin && origin != null -> {
-                            // 有锚点返回：基准 270ms，手势已收回一部分时按剩余距离缩短。
-                            val full = heroCloseDurationMs()
+                            // 有锚点返回：若详情页已轻微下滚，按滚动位移柔和拉长归位时长并走轻缓减速，避免跳动感。
+                            val scrollShiftPx = (heroTargetRect?.top?.let { kotlin.math.abs(it - origin.top) } ?: 0f)
+                            val extraMs = ((scrollShiftPx / 420f).coerceIn(0f, 1f) * 95f).roundToInt()
+                            val full = heroCloseDurationMs() + extraMs
                             val remaining = expandProgress.value.coerceIn(0f, 1f)
-                            val ms = (full * sqrt(remaining.toDouble()).toFloat()).roundToInt().coerceIn(70, full)
-                            tween(durationMillis = ms, easing = androidx.compose.animation.core.LinearEasing)
+                            val ms = (full * sqrt(remaining.toDouble()).toFloat()).roundToInt().coerceIn(80, full)
+                            tween(
+                                durationMillis = ms,
+                                easing = if (extraMs > 12) androidx.compose.animation.core.CubicBezierEasing(0.22f, 1f, 0.36f, 1f)
+                                    else androidx.compose.animation.core.LinearEasing
+                            )
                         }
                         isInPlaceOrigin -> tween(durationMillis = inPlaceCloseDurationMs(), easing = HeroSceneEasing)
                         origin != null -> {

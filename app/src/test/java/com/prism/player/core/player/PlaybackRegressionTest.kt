@@ -5,6 +5,17 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PlaybackRegressionTest {
+    @Test fun assRenderingUsesScreenPixelsAsACeilingAndKeepsSmallerOverlays() {
+        assertEquals(4_096_000, AssSurfaceSizeLogic.renderPixelLimit(2560, 1600))
+        assertEquals(4_096_000, AssSurfaceSizeLogic.renderPixelLimit(1600, 2560))
+        assertEquals(921_600, AssSurfaceSizeLogic.renderPixelLimit(1280, 720))
+        assertEquals(Int.MAX_VALUE, AssSurfaceSizeLogic.renderPixelLimit(65536, 65536))
+        assertEquals(1280 to 720, AssSurfaceSizeLogic.resolveValidSurfaceSize(
+            assOverlayW = 1280, assOverlayH = 720, surfaceW = 2560, surfaceH = 1600,
+            videoW = 3840, videoH = 2160
+        ))
+    }
+
     @Test fun sustainedDropsRequireThreeBadWindowsAfterWarmup() {
         val monitor = SustainedFrameDrops()
         for (i in 0..3) assertTrue(!monitor.sample(i * 2000L, i * 45, i * 5))

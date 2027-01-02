@@ -133,6 +133,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalConfiguration
@@ -257,12 +258,15 @@ fun MediaDetailScreen(
     val screenHeightDp = detailConfig.screenHeightDp
     val isTabletLandscape = screenWidthDp >= 600 && screenWidthDp > screenHeightDp
     val rawCoverHeight = when {
-        isTabletLandscape -> (screenHeightDp * 0.48f).dp.coerceIn(270.dp, 370.dp)
+        isTabletLandscape -> (screenHeightDp * 0.64f).dp.coerceIn(400.dp, 510.dp)
         captionMotion != null -> com.prism.player.ui.theme.HeroFeatherSpec.carouselHeight(screenHeightDp, wide = !initialHeroTopAligned)
         else -> (screenHeightDp * 0.55f).dp.coerceIn(405.dp, 510.dp)
     }
-    // Let the feather continue behind the rating row without pushing the controls down.
-    val ratingOverlap = if (settings.showRatingsBar) 44.dp else 24.dp
+    // Let the feather + progressive blur begin below the logo (around the rating row) without pushing controls down.
+    val ratingOverlap = when {
+        isTabletLandscape -> if (settings.showRatingsBar) 184.dp else 164.dp
+        else -> if (settings.showRatingsBar) 44.dp else 24.dp
+    }
     val coverHeight = with(density) { rawCoverHeight.toPx().roundToInt().toDp() }
 
     val inheritedAmbient = com.prism.player.ui.theme.LocalGlobalAmbientPalette.current
@@ -667,9 +671,13 @@ fun MediaDetailScreen(
     )
     // 上报详情头图在窗口中的位置，供首页轮播 Hero 的展开/返回飞行层作为终点。
     // 滚离顶部后失效，让转场回退为普通淡出，不强行把已滚走的海报飞回首页。
+    val heroReturnMaxScrollPx = with(density) { (coverHeight.toPx() * 0.50f).roundToInt().coerceAtLeast(2) }
     var heroBoxRect by remember(item.id) { mutableStateOf<Rect?>(null) }
-    val heroAtRest by remember(listState) {
-        derivedStateOf { listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset <= 2 }
+    val heroAtRest by remember(listState, heroReturnMaxScrollPx) {
+        derivedStateOf {
+            listState.firstVisibleItemIndex == 0 &&
+                listState.firstVisibleItemScrollOffset <= heroReturnMaxScrollPx
+        }
     }
     val latestOnHeroBounds by rememberUpdatedState(onHeroBoundsChanged)
     LaunchedEffect(heroAtRest, heroBoxRect) {
@@ -719,9 +727,17 @@ fun MediaDetailScreen(
                                 .onGloballyPositioned { coordinates ->
                                     if (coordinates.isAttached &&
                                         listState.firstVisibleItemIndex == 0 &&
-                                        listState.firstVisibleItemScrollOffset <= 2
+                                        listState.firstVisibleItemScrollOffset <= heroReturnMaxScrollPx
                                     ) {
-                                        val r = coordinates.boundsInWindow()
+                                        val topLeft = coordinates.positionInWindow()
+                                        val parallaxY = listState.firstVisibleItemScrollOffset.toFloat() * 0.20f
+                                        val visualTop = topLeft.y + parallaxY
+                                        val r = Rect(
+                                            left = topLeft.x,
+                                            top = visualTop,
+                                            right = topLeft.x + coordinates.size.width.toFloat(),
+                                            bottom = visualTop + coordinates.size.height.toFloat()
+                                        )
                                         if (heroBoxRect != r) heroBoxRect = r
                                     }
                                 }
@@ -752,6 +768,7 @@ fun MediaDetailScreen(
                                         drawContent()
                                         drawRect(
                                             brush = com.prism.player.ui.theme.HeroFeatherSpec.detailBottomMaskBrush(
+                                                isWideDetail = isTabletLandscape,
                                                 startY = 0f,
                                                 endY = size.height
                                             ),
@@ -1075,13 +1092,28 @@ fun MediaDetailScreen(
                                                     .height(82.dp)
                                             )
                                         } else {
+                                            val useLightTitle = com.prism.player.ui.theme.rememberHeroTitleUseLightText(
+                                                imageUrl = fallbackSeriesBackdrop,
+                                                isDark = isDark,
+                                                leftFrac = 0.24f,
+                                                rightFrac = 0.72f,
+                                                topFrac = 0.56f,
+                                                bottomFrac = 0.80f
+                                            )
+                                            val adaptiveTitleColor = if (useLightTitle) Color.White else Color(0xFF111827)
+                                            val adaptiveShadow = androidx.compose.ui.graphics.Shadow(
+                                                color = if (useLightTitle) Color.Black.copy(alpha = 0.58f) else Color.White.copy(alpha = 0.78f),
+                                                offset = Offset(0f, 2f),
+                                                blurRadius = 12f
+                                            )
                                             Text(
                                                 text = item.name,
-                                                color = textPrimary,
+                                                color = adaptiveTitleColor,
                                                 fontSize = 30.sp,
                                                 fontWeight = FontWeight.Bold,
                                                 maxLines = 2,
-                                                overflow = TextOverflow.Ellipsis
+                                                overflow = TextOverflow.Ellipsis,
+                                                style = androidx.compose.ui.text.TextStyle(shadow = adaptiveShadow)
                                             )
                                         }
                                     }
@@ -1135,6 +1167,31 @@ fun MediaDetailScreen(
                                         verticalAlignment = Alignment.CenterVertically,
                                         modifier = Modifier.padding(top = 2.dp)
                                     ) {
+                                        LiquidGlassCircleButton(
+                                            onClick = { onToggleFavorite(item) },
+                                            backdrop = detailBgBackdrop,
+                                            size = 46.dp,
+                                            tintColor = secondaryBtnTint,
+                                            blurRadius = 6.dp,
+                                            refractionHeight = 14.dp,
+                                            refractionAmount = 26.dp,
+                                            borderWidth = 1.0.dp,
+                                            borderAlpha = if (isDark) 0.65f else 0.88f,
+                                            modifier = Modifier.shadow(
+                                                elevation = if (isDark) 8.dp else 6.dp,
+                                                shape = CircleShape,
+                                                ambientColor = Color.Black.copy(alpha = 0.16f),
+                                                spotColor = Color.Black.copy(alpha = 0.22f)
+                                            )
+                                        ) {
+                                            Icon(
+                                                imageVector = if (item.isFavorite) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
+                                                contentDescription = if (item.isFavorite) "取消收藏" else "收藏",
+                                                tint = if (item.isFavorite) Color(0xFFEF4444) else secondaryBtnIconTint,
+                                                modifier = Modifier.size(20.dp)
+                                            )
+                                        }
+
                                         var playBounds by remember { mutableStateOf<Rect?>(null) }
                                         val hasDetailBackdrop = item.heroBackdropUrl.isNotBlank() || item.backdropUrl.isNotBlank()
                                         LiquidGlassCapsuleButton(
@@ -1207,31 +1264,6 @@ fun MediaDetailScreen(
                                                     }
                                                 }
                                             }
-                                        }
-
-                                        LiquidGlassCircleButton(
-                                            onClick = { onToggleFavorite(item) },
-                                            backdrop = detailBgBackdrop,
-                                            size = 46.dp,
-                                            tintColor = secondaryBtnTint,
-                                            blurRadius = 6.dp,
-                                            refractionHeight = 14.dp,
-                                            refractionAmount = 26.dp,
-                                            borderWidth = 1.0.dp,
-                                            borderAlpha = if (isDark) 0.65f else 0.88f,
-                                            modifier = Modifier.shadow(
-                                                elevation = if (isDark) 8.dp else 6.dp,
-                                                shape = CircleShape,
-                                                ambientColor = Color.Black.copy(alpha = 0.16f),
-                                                spotColor = Color.Black.copy(alpha = 0.22f)
-                                            )
-                                        ) {
-                                            Icon(
-                                                imageVector = if (item.isFavorite) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
-                                                contentDescription = if (item.isFavorite) "取消收藏" else "收藏",
-                                                tint = if (item.isFavorite) Color(0xFFEF4444) else secondaryBtnIconTint,
-                                                modifier = Modifier.size(20.dp)
-                                            )
                                         }
 
                                         val isSeriesEpisodeTarget = isSeries && primaryPlayTarget.type.equals("Episode", ignoreCase = true)

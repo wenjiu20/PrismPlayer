@@ -726,11 +726,25 @@ fun MediaLibraryScreen(
                             if (isTabletLandscape) {
                                 Box(
                                     modifier = Modifier
-                                        .fillMaxSize()
+                                        .align(Alignment.BottomStart)
+                                        .fillMaxWidth(0.56f)
+                                        .fillMaxHeight(0.46f)
+                                        .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+                                        .drawWithContent {
+                                            drawContent()
+                                            drawRect(
+                                                brush = Brush.verticalGradient(
+                                                    0.0f to Color.Transparent,
+                                                    0.38f to Color.Black,
+                                                    1.0f to Color.Black
+                                                ),
+                                                blendMode = BlendMode.DstIn
+                                            )
+                                        }
                                         .background(
                                             Brush.horizontalGradient(
-                                                0.0f to ambientCanvas.copy(alpha = if (isDark) 0.56f else 0.44f),
-                                                0.48f to ambientCanvas.copy(alpha = if (isDark) 0.16f else 0.12f),
+                                                0.0f to ambientCanvas.copy(alpha = if (isDark) 0.36f else 0.18f),
+                                                0.55f to ambientCanvas.copy(alpha = if (isDark) 0.12f else 0.06f),
                                                 1.0f to Color.Transparent
                                             )
                                         )
@@ -764,6 +778,33 @@ fun MediaLibraryScreen(
                                                 .height(82.dp),
                                             contentAlignment = if (isTabletLandscape) Alignment.CenterStart else Alignment.BottomCenter
                                         ) {
+                                            val homeTitleImg = if (isWideHero) {
+                                                item.heroBackdropUrl.ifBlank { item.backdropUrl }.ifBlank { item.primaryUrl }
+                                            } else {
+                                                item.heroPrimaryUrl.ifBlank { item.primaryUrl }.ifBlank { item.backdropUrl }
+                                            }
+                                            val useLightTitle = if (isTabletLandscape) {
+                                                com.prism.player.ui.theme.rememberHeroTitleUseLightText(
+                                                    imageUrl = homeTitleImg,
+                                                    isDark = isDark,
+                                                    leftFrac = 0.04f,
+                                                    rightFrac = 0.50f,
+                                                    topFrac = 0.48f,
+                                                    bottomFrac = 0.78f
+                                                )
+                                            } else isDark
+                                            val adaptiveTitleColor = when {
+                                                !isTabletLandscape -> heroTextPrimary
+                                                useLightTitle -> Color.White
+                                                else -> Color(0xFF111827)
+                                            }
+                                            val adaptiveTitleShadow = if (isTabletLandscape) {
+                                                androidx.compose.ui.graphics.Shadow(
+                                                    color = if (useLightTitle) Color.Black.copy(alpha = 0.58f) else Color.White.copy(alpha = 0.78f),
+                                                    offset = Offset(0f, 2f),
+                                                    blurRadius = 12f
+                                                )
+                                            } else null
                                             if (!item.logoUrl.isNullOrBlank()) {
                                                 val logoRequest = remember(item.logoUrl, item.id, item.logoTag) {
                                                     ImageCacheHelper.buildCachedImageRequest(
@@ -784,12 +825,13 @@ fun MediaLibraryScreen(
                                                 if (logoState is coil.compose.AsyncImagePainter.State.Error) {
                                                     Text(
                                                         text = item.name,
-                                                        color = heroTextPrimary,
+                                                        color = adaptiveTitleColor,
                                                         fontSize = if (isTabletLandscape) 28.sp else 24.sp,
                                                         fontWeight = FontWeight.Bold,
                                                         textAlign = if (isTabletLandscape) TextAlign.Start else TextAlign.Center,
                                                         maxLines = 1,
-                                                        overflow = TextOverflow.Ellipsis
+                                                        overflow = TextOverflow.Ellipsis,
+                                                        style = androidx.compose.ui.text.TextStyle(shadow = adaptiveTitleShadow)
                                                     )
                                                 } else {
                                                     Image(
@@ -804,12 +846,13 @@ fun MediaLibraryScreen(
                                             } else {
                                                 Text(
                                                     text = item.name,
-                                                    color = heroTextPrimary,
+                                                    color = adaptiveTitleColor,
                                                     fontSize = if (isTabletLandscape) 28.sp else 24.sp,
                                                     fontWeight = FontWeight.Bold,
                                                     textAlign = if (isTabletLandscape) TextAlign.Start else TextAlign.Center,
                                                     maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    style = androidx.compose.ui.text.TextStyle(shadow = adaptiveTitleShadow)
                                                 )
                                             }
                                         }
@@ -1274,7 +1317,7 @@ fun MediaLibraryScreen(
                     }
                     moduleKey.startsWith("shelf_") -> {
                         val shelf = shelfByModuleKey[moduleKey]
-                        if (shelf != null && settings.showHomeCategoryShelves && moduleKey !in serverLayout.hiddenModuleKeys) {
+                        if (shelf != null && shelf.items.isNotEmpty() && settings.showHomeCategoryShelves && moduleKey !in serverLayout.hiddenModuleKeys) {
                             item(key = "home_shelf_${shelf.view.id}") {
                                 Column(modifier = Modifier.padding(top = 24.dp)) {
                                     SectionHeaderRow(

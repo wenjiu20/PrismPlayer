@@ -56,6 +56,7 @@ import com.prism.player.core.network.SignedUrlRenewalInterceptor
 import com.prism.player.core.network.SignedUrlSession
 import com.prism.player.core.network.redactSensitiveUrl
 import com.prism.player.core.network.sameOrigin
+import com.prism.player.core.settings.AssRenderMode
 import androidx.media3.decoder.ffmpeg.FfmpegAudioRenderer
 import androidx.media3.decoder.ffmpeg.FfmpegLibrary
 import androidx.media3.exoplayer.DecoderReuseEvaluation
@@ -121,7 +122,7 @@ private fun isGpuRpuEligible(fmt: Format, policy: DolbyOutputPolicy): Boolean {
 }
 
 @OptIn(UnstableApi::class)
-class Media3PlaybackEngine : PlaybackEngine {
+class Media3PlaybackEngine(private val screenPixelCount: () -> Int = { 1920 * 1080 }) : PlaybackEngine {
     override val engineType: EngineType = EngineType.MEDIA3
 
     private val _state = MutableStateFlow(PlaybackState())
@@ -146,11 +147,16 @@ class Media3PlaybackEngine : PlaybackEngine {
     )
     override val capabilities: StateFlow<EngineCapabilities> = _capabilities.asStateFlow()
 
-    val assHandler = AssHandler(
-        AssRenderType.OVERLAY_CANVAS,
-        AssHandlerConfig(cacheSize = 64, maxRenderPixels = 1920 * 1080)
+    internal var sessionAssRenderMode = AssRenderMode.CANVAS
+
+    private fun createAssHandler(type: AssRenderType, pixelLimit: Int) = AssHandler(
+        type,
+        AssHandlerConfig(cacheSize = 64, maxRenderPixels = pixelLimit)
     )
-    private val assSubtitleParserFactory = AssSubtitleParserFactory(assHandler)
+
+    private val _activeAssHandler = MutableStateFlow(createAssHandler(AssRenderType.OVERLAY_CANVAS, screenPixelCount()))
+    val activeAssHandler = _activeAssHandler.asStateFlow()
+    private val assHandler get() = _activeAssHandler.value
 
     private val _hasActiveAssTrack = MutableStateFlow(false)
     val hasActiveAssTrack: StateFlow<Boolean> = _hasActiveAssTrack.asStateFlow()
@@ -364,9 +370,19 @@ class Media3PlaybackEngine : PlaybackEngine {
     }
 
     override fun initialize(context: Context) {
-        if (exoPlayer != null) return
         appContext = context.applicationContext
         runOnMain {
+            val renderType = when (sessionAssRenderMode) {
+                AssRenderMode.CANVAS -> AssRenderType.OVERLAY_CANVAS
+                AssRenderMode.OPEN_GL -> AssRenderType.OVERLAY_OPEN_GL
+            }
+            // 渲染上限随屏幕变化，实际尺寸仍按字幕视图计算。旋转或缩放不重建播放器。
+            val pixelLimit = screenPixelCount()
+            if (assHandler.renderType != renderType || assHandler.config.maxRenderPixels != pixelLimit) {
+                if (exoPlayer != null) stop()
+                releasePlayer()
+                _activeAssHandler.value = createAssHandler(renderType, pixelLimit)
+            }
             if (exoPlayer != null) return@runOnMain
             val cfg = _renderConfig.value
             val maxBufMs = (cfg.maxBufferDurationSec.coerceIn(15, 120) * 1000)
@@ -545,6 +561,7 @@ class Media3PlaybackEngine : PlaybackEngine {
             )
             exoPlayer = player
             assHandler.init(player)
+            syncAssSurfaceSize()
             player.addListener(playerListener)
             player.addAnalyticsListener(analyticsListener)
             attachedSurface?.let { player.setVideoSurface(it) }
@@ -914,6 +931,7 @@ class Media3PlaybackEngine : PlaybackEngine {
         dataSourceFactory: DataSource.Factory,
         isLoopbackProxy: Boolean = false
     ): DefaultMediaSourceFactory {
+        val assSubtitleParserFactory = AssSubtitleParserFactory(assHandler)
         val tsFlags = DefaultTsPayloadReaderFactory.FLAG_ENABLE_HDMV_DTS_AUDIO_STREAMS or
             DefaultTsPayloadReaderFactory.FLAG_IGNORE_SPLICE_INFO_STREAM
         val baseFactory = DefaultExtractorsFactory()
@@ -1401,16 +1419,19 @@ class Media3PlaybackEngine : PlaybackEngine {
         stopBackgroundDiskPrefetch()
         activeUrlSession?.cancel()
         activeUrlSession = null
+        runOnMain { releasePlayer() }
+        scope.cancel()
+    }
+
+    private fun releasePlayer() {
         pollJob?.cancel()
         pollJob = null
-        runOnMain {
-            exoPlayer?.removeListener(playerListener)
-            exoPlayer?.removeAnalyticsListener(analyticsListener)
-            exoPlayer?.release()
-            exoPlayer = null
-        }
+        exoPlayer?.removeListener(playerListener)
+        exoPlayer?.removeAnalyticsListener(analyticsListener)
+        exoPlayer?.release()
+        exoPlayer = null
+        trackSelector = null
         runCatching { assHandler.release() }
-        scope.cancel()
     }
 
     private fun applyTrackSelection(trackType: Int, trackId: String) {

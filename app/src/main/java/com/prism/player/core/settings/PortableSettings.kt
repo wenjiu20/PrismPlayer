@@ -14,6 +14,6 @@ internal object PortableSettings {
         "instantStartEnabled", "resumeSeekMode", "seekStepSeconds", "tapLeft", "tapRight", "holdLeft",
         "holdRight", "swipeLevels", "swipeSeek", "holdSlide", "slowSpeed", "doubleTapSeek",
         "seekForwardSeconds", "seekBackwardSeconds", "playerOrientation", "autoPlayNextLimit", "isoPlayMode",
-        "autoEnterPipOnLeave", "backgroundAudioPlayback", "rememberSeriesTracks"
+        "autoEnterPipOnLeave", "backgroundAudioPlayback", "rememberSeriesTracks", "assRenderMode"
     )
 }

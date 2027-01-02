@@ -189,6 +189,7 @@ class MediaServerStore(context: Context) {
         _heroLastRefreshElapsedMs.value = if (_heroItems.value.isEmpty()) 0L else android.os.SystemClock.elapsedRealtime()
         _resumeItems.value = snap?.resumeItems.orEmpty()
         _libraryShelves.value = snap?.libraryShelves.orEmpty()
+        lastFullLibrarySyncElapsedMs = 0L
         refreshActiveServer()
     }
 
@@ -325,6 +326,8 @@ class MediaServerStore(context: Context) {
     }
 
     private var homeRefreshGeneration = 0L
+    private var lastFullLibrarySyncElapsedMs = 0L
+    private val fullLibrarySyncCooldownMs = 30L * 60_000L
 
     fun refreshActiveServer(forceRefreshHero: Boolean = false, refreshStats: Boolean = true, foreground: Boolean = false) {
         val server = repo.servers.value.firstOrNull { it.id == repo.activeServerId.value } ?: activeServer.value ?: run {
@@ -341,53 +344,116 @@ class MediaServerStore(context: Context) {
         scope.launch {
             _isLoading.value = true
             runCatching {
-                val updated = if (refreshStats) client.pingAndStats(server) else server
-                if (repo.activeServerId.value != server.id) return@runCatching
-                if (refreshStats && server in repo.servers.value) repo.upsert(updated, setActive = false)
                 val todayKey = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+                // 冷启动或距离上次全量同步超过 30 分钟时自动静默刷新一次媒体库与书架；
+                // 30 分钟内切回前台且已有本地缓存时，仅轻量同步继续观看/下一集，避免频繁请求耗电；
+                // 手动下拉刷新、切服/改服或首次无缓存时立即全量同步媒体库大文件夹与合集。
+                val nowElapsed = android.os.SystemClock.elapsedRealtime()
+                val withinLibrarySyncCooldown = lastFullLibrarySyncElapsedMs > 0L &&
+                    (nowElapsed - lastFullLibrarySyncElapsedMs) < fullLibrarySyncCooldownMs
+                val lightweightForeground = foreground && !forceRefreshHero &&
+                    _libraryShelves.value.isNotEmpty() && withinLibrarySyncCooldown
+
+                // pingAndStats 与核心内容请求完全并行，不再串行阻塞首页刷新
+                val statsDeferred = if (refreshStats) async { runCatching { client.pingAndStats(server) }.getOrNull() } else null
+                val resumeDeferred = async { client.fetchResumeItems(server) }
+                val nextUpDeferred = async { client.fetchNextUpItems(server) }
+
+                if (lightweightForeground) {
+                    val rawResume = resumeDeferred.await()
+                    val newNextUp = nextUpDeferred.await()
+                    val updated = statsDeferred?.await() ?: server
+                    if (repo.activeServerId.value != server.id) return@runCatching
+                    if (refreshStats && updated != server && server in repo.servers.value) repo.upsert(updated, setActive = false)
+                    val mergedResume = ContinueWatchingLogic.mergeContinueWatchingQueue(
+                        resumeItems = rawResume,
+                        nextUpItems = newNextUp,
+                        localTouchMs = loadLocalTouchesForServer(server.id)
+                    )
+                    if (generation != homeRefreshGeneration || repo.activeServerId.value != server.id || repo.servers.value.none { it.id == server.id && it.accessToken == server.accessToken }) return@runCatching
+                    _nextUpItems.value = newNextUp
+                    if (!holdResumeOrderForPlayer) _resumeItems.value = mergedResume
+                    val savedDayKey = HomeSnapshotCache.loadSavedDayKey(appContext, server.id).ifBlank { todayKey }
+                    HomeSnapshotCache.save(appContext, server.id, HomeSnapshotData(_heroItems.value, _resumeItems.value, _libraryShelves.value, savedDayKey))
+                    return@runCatching
+                }
+
                 // Timed rotation belongs to refreshHeroBatchSilently, never to foreground sync.
                 val shouldRefreshHeroPool = forceRefreshHero || _heroItems.value.isEmpty()
 
-                val fetchedViews = client.fetchViews(updated)
-                if (foreground && fetchedViews.isEmpty() && _libraryShelves.value.isNotEmpty()) return@runCatching
-                val rawResume = client.fetchResumeItems(updated)
-                val newNextUp = client.fetchNextUpItems(updated)
+                val viewsDeferred = async { client.fetchViewsResult(server) }
+                val heroDeferred = if (shouldRefreshHeroPool) {
+                    val seed = System.nanoTime() xor server.id.hashCode().toLong()
+                    val prevIds = _heroItems.value.map { it.id }.toSet()
+                    async {
+                        client.fetchHeroRecommendationPool(server, shuffleSeed = seed, excludeIds = prevIds)
+                            .ifEmpty { client.fetchLatestItems(server) }
+                    }
+                } else null
+
+                val viewsResult = viewsDeferred.await()
+                if (!viewsResult.success) {
+                    if (viewsResult.httpCode == 401 || viewsResult.httpCode == 403) {
+                        if (generation == homeRefreshGeneration) {
+                            _statusMessage.value = "服务器认证已失效（HTTP ${viewsResult.httpCode}），请编辑服务器重新验证登录"
+                        }
+                        return@runCatching
+                    }
+                    if (foreground && _libraryShelves.value.isNotEmpty()) return@runCatching
+                    if (generation == homeRefreshGeneration) {
+                        _statusMessage.value = "同步媒体库失败: ${viewsResult.errorMessage ?: "网络不可达"}"
+                    }
+                    return@runCatching
+                }
+                val fetchedViews = viewsResult.views
+
+                // 拿到媒体库列表后立即以更高并发拉取书架，同时先完成首屏 Hero + 继续观看并第一时间刷新 UI
+                val shelvesDeferred = async {
+                    fetchedViews.chunked(6).flatMap { batch ->
+                        if (generation != homeRefreshGeneration) emptyList()
+                        else batch.map { view -> async { client.fetchShelfItems(server, view, limit = 12) } }.awaitAll()
+                    }
+                }
+
+                val rawResume = resumeDeferred.await()
+                val newNextUp = nextUpDeferred.await()
                 val mergedResume = ContinueWatchingLogic.mergeContinueWatchingQueue(
                     resumeItems = rawResume,
                     nextUpItems = newNextUp,
-                    localTouchMs = loadLocalTouchesForServer(updated.id)
+                    localTouchMs = loadLocalTouchesForServer(server.id)
                 )
                 val newHero = if (shouldRefreshHeroPool) {
-                    val seed = System.nanoTime() xor updated.id.hashCode().toLong()
-                    val prevIds = _heroItems.value.map { it.id }.toSet()
-                    client.fetchHeroRecommendationPool(updated, shuffleSeed = seed, excludeIds = prevIds)
-                        .ifEmpty { client.fetchLatestItems(updated) }
-                        .ifEmpty { mergedResume.take(6) }
+                    heroDeferred?.await().orEmpty().ifEmpty { mergedResume.take(6) }
                 } else emptyList()
-                val newShelves = fetchedViews.chunked(3).flatMap { batch ->
-                    if (generation != homeRefreshGeneration) return@runCatching
-                    batch.map { view -> async { client.fetchShelfItems(updated, view, limit = 12) } }.awaitAll()
-                }.filter { it.items.isNotEmpty() }
-                if (foreground && newShelves.isEmpty() && _libraryShelves.value.isNotEmpty()) return@runCatching
-                val refreshed = newShelves.flatMap { it.items }.associateByTo(mutableMapOf()) { it.id }
-                if (!shouldRefreshHeroPool) {
-                    val missing = _heroItems.value.map { it.id }.filterNot { it in refreshed }
-                    client.fetchCurrentHeroItems(updated, missing).associateByTo(refreshed) { it.id }
-                }
 
-                if (generation != homeRefreshGeneration || repo.activeServerId.value != updated.id || repo.servers.value.none { it.id == updated.id && it.accessToken == updated.accessToken }) return@runCatching
+                if (generation != homeRefreshGeneration || repo.activeServerId.value != server.id || repo.servers.value.none { it.id == server.id && it.accessToken == server.accessToken }) return@runCatching
+                // 首屏数据（轮播图、继续观看、媒体库入口）立即落盘渲染，不等全部分类书架全部结束
                 _views.value = fetchedViews
                 _nextUpItems.value = newNextUp
-                // StateFlow compares the entire model, including order, artwork tags, titles and metadata.
                 if (!holdResumeOrderForPlayer) _resumeItems.value = mergedResume
                 if (shouldRefreshHeroPool && newHero.isNotEmpty()) {
                     _heroItems.value = newHero
                     _heroLastRefreshElapsedMs.value = android.os.SystemClock.elapsedRealtime()
-                } else {
+                }
+
+                val newShelves = shelvesDeferred.await()
+                val refreshed = newShelves.flatMap { it.items }.associateByTo(mutableMapOf()) { it.id }
+                if (!shouldRefreshHeroPool) {
+                    val missing = _heroItems.value.map { it.id }.filterNot { it in refreshed }
+                    if (missing.isNotEmpty()) {
+                        client.fetchCurrentHeroItems(server, missing).associateByTo(refreshed) { it.id }
+                    }
+                }
+                val updated = statsDeferred?.await() ?: server
+                if (refreshStats && updated != server && server in repo.servers.value) repo.upsert(updated, setActive = false)
+
+                if (generation != homeRefreshGeneration || repo.activeServerId.value != server.id || repo.servers.value.none { it.id == server.id && it.accessToken == server.accessToken }) return@runCatching
+                if (!shouldRefreshHeroPool) {
                     _heroItems.value = _heroItems.value.map { refreshed[it.id] ?: it }
                 }
                 _libraryShelves.value = newShelves
-                HomeSnapshotCache.save(appContext, updated.id, HomeSnapshotData(_heroItems.value, _resumeItems.value, newShelves, todayKey))
+                lastFullLibrarySyncElapsedMs = android.os.SystemClock.elapsedRealtime()
+                HomeSnapshotCache.save(appContext, server.id, HomeSnapshotData(_heroItems.value, _resumeItems.value, newShelves, todayKey))
             }.onFailure {
                 if (generation == homeRefreshGeneration) _statusMessage.value = "刷新失败: ${it.message}"
             }
@@ -489,7 +555,7 @@ class MediaServerStore(context: Context) {
         _browseScrollResetNonce.value += 1
         browseJob = scope.launch {
             _isBrowseLoading.value = true
-            val res = client.fetchItemsInView(server, view.id, sort, order, q, startIndex = 0, limit = browsePageSize)
+            val res = client.fetchItemsInView(server, view.id, sort, order, q, startIndex = 0, limit = browsePageSize, collectionType = view.collectionType)
             val merged = if (sort == LibrarySortMode.DATE_LAST_CONTENT_ADDED && order == LibrarySortOrder.DESCENDING && q.isBlank()) {
                 val seeded = browseSeed.associateBy { it.id }
                 res.items.map { seeded[it.id] ?: it }
@@ -513,7 +579,7 @@ class MediaServerStore(context: Context) {
         val q = _browseQuery.value
         scope.launch {
             _isBrowseLoadingMore.value = true
-            val res = client.fetchItemsInView(server, view.id, sort, order, q, startIndex = loadedSoFar, limit = 60)
+            val res = client.fetchItemsInView(server, view.id, sort, order, q, startIndex = loadedSoFar, limit = 60, collectionType = view.collectionType)
             if (res.items.isNotEmpty()) {
                 _browseItems.update { prev -> (prev + res.items).distinctBy { it.id } }
             }
@@ -540,7 +606,7 @@ class MediaServerStore(context: Context) {
         val q = _browseQuery.value
         browseJob = scope.launch {
             _isBrowseLoading.value = true
-            val res = client.fetchItemsInView(server, view.id, sort, order, q, startIndex = offset, limit = browsePageSize)
+            val res = client.fetchItemsInView(server, view.id, sort, order, q, startIndex = offset, limit = browsePageSize, collectionType = view.collectionType)
             _browseItems.value = res.items
             if (res.totalCount > 0) _browseTotalCount.value = res.totalCount
             _isBrowseLoading.value = false
@@ -556,6 +622,17 @@ class MediaServerStore(context: Context) {
         enableAggregation: Boolean = true,
         mdbListApiKey: String = ""
     ) {
+        if (item.type.equals("BoxSet", ignoreCase = true)) {
+            openBrowseView(
+                MediaLibraryView(
+                    id = item.id,
+                    name = item.name,
+                    collectionType = "mixed",
+                    imageUrl = item.primaryUrl.ifBlank { item.backdropUrl }
+                )
+            )
+            return
+        }
         val entryId = UUID.randomUUID().toString()
         val isEpisode = item.type.equals("Episode", ignoreCase = true) && !item.seriesId.isNullOrBlank()
         val targetItem = if (isEpisode) {

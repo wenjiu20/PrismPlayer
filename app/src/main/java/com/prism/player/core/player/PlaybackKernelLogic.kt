@@ -2148,6 +2148,10 @@ object WatchStatsAnalytics {
 }
 
 object AssSurfaceSizeLogic {
+    fun renderPixelLimit(widthPx: Int, heightPx: Int): Int =
+        (widthPx.coerceAtLeast(1).toLong() * heightPx.coerceAtLeast(1))
+            .coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+
     fun resolveValidSurfaceSize(
         assOverlayW: Int,
         assOverlayH: Int,

@@ -59,6 +59,71 @@ data class AmbientPalette(
 }
 
 private val ambientCache = LruCache<String, AmbientPalette>(48)
+private val heroRegionLumCache = LruCache<String, Float>(64)
+
+/**
+ * 方案 A：采样剧照标题落点区域的平均感知亮度（0f..1f），
+ * 用于无艺术字 Logo 时在浅色/深色模式下自动切换最清晰的高对比度标题字色。
+ * @return true 表示该区域偏暗，应使用纯白文字 + 柔和暗投影；false 表示该区域偏亮，应使用深色文字 + 轻亮投影。
+ */
+@Composable
+fun rememberHeroTitleUseLightText(
+    imageUrl: String?,
+    isDark: Boolean,
+    leftFrac: Float = 0.04f,
+    rightFrac: Float = 0.56f,
+    topFrac: Float = 0.52f,
+    bottomFrac: Float = 0.80f
+): Boolean {
+    if (isDark) return true
+    if (imageUrl.isNullOrBlank()) return false
+    val context = LocalContext.current
+    val key = "$imageUrl|$leftFrac|$rightFrac|$topFrac|$bottomFrac"
+    val cached = remember(key) { heroRegionLumCache.get(key) }
+    var avgLum by remember(key) { mutableStateOf(cached) }
+
+    LaunchedEffect(key) {
+        if (heroRegionLumCache.get(key) != null) {
+            avgLum = heroRegionLumCache.get(key)
+            return@LaunchedEffect
+        }
+        val sampled = withContext(Dispatchers.IO) {
+            runCatching {
+                val loader = Coil.imageLoader(context)
+                val req = ImageRequest.Builder(context)
+                    .data(imageUrl)
+                    .size(48, 48)
+                    .allowHardware(false)
+                    .build()
+                val res = loader.execute(req) as? SuccessResult ?: return@runCatching null
+                val bmp = res.drawable.toBitmap(32, 32, Bitmap.Config.ARGB_8888)
+                val x0 = (bmp.width * leftFrac).toInt().coerceIn(0, bmp.width - 1)
+                val x1 = (bmp.width * rightFrac).toInt().coerceIn(x0 + 1, bmp.width)
+                val y0 = (bmp.height * topFrac).toInt().coerceIn(0, bmp.height - 1)
+                val y1 = (bmp.height * bottomFrac).toInt().coerceIn(y0 + 1, bmp.height)
+                var sum = 0.0
+                var count = 0
+                for (y in y0 until y1) {
+                    for (x in x0 until x1) {
+                        val px = bmp.getPixel(x, y)
+                        val r = ((px shr 16) and 0xFF) / 255.0
+                        val g = ((px shr 8) and 0xFF) / 255.0
+                        val b = (px and 0xFF) / 255.0
+                        sum += 0.299 * r + 0.587 * g + 0.114 * b
+                        count++
+                    }
+                }
+                if (count > 0) (sum / count).toFloat() else null
+            }.getOrNull()
+        }
+        if (sampled != null) {
+            heroRegionLumCache.put(key, sampled)
+            avgLum = sampled
+        }
+    }
+    // 电影剧照默认多偏暗，采样完成前先按偏暗（白字+轻暗投影）防黑字隐身；平均亮度 >= 0.62 时切深色字。
+    return (avgLum ?: 0.35f) < 0.62f
+}
 
 /**
  * Pure-Kotlin 海报弥散 (Poster Ambient Diffusion) palette extractor.
@@ -365,15 +430,16 @@ internal val LocalGlobalAmbientPalette = androidx.compose.runtime.compositionLoc
  * 首页轮播、飞行转场与资源详情页共用的头图羽化 / 顶底轻雾参数，确保首页与详情视觉程度完全统一。
  */
 object HeroFeatherSpec {
-    val TOP_SCRIM_HEIGHT = 40.dp
+    val TOP_SCRIM_HEIGHT = 34.dp
 
     fun carouselHeight(screenHeightDp: Int, wide: Boolean) =
         if (wide) (screenHeightDp * 0.49f).dp.coerceIn(370.dp, 440.dp)
         else (screenHeightDp * 0.62f).dp.coerceIn(470.dp, 560.dp)
 
     const val HOME_PORTRAIT_START = 0.56f
-    const val HOME_WIDE_START = 0.54f
+    const val HOME_WIDE_START = 0.68f
     const val DETAIL_START = 0.59f
+    const val DETAIL_WIDE_START = 0.66f
     const val FEATHER_ZERO_END = 0.998f
 
     private fun buildSmoothBottomMaskBrush(
@@ -409,8 +475,16 @@ object HeroFeatherSpec {
             endY = endY
         )
 
-    fun detailBottomMaskBrush(startY: Float? = null, endY: Float? = null): Brush =
-        buildSmoothBottomMaskBrush(start = DETAIL_START, startY = startY, endY = endY)
+    fun detailBottomMaskBrush(
+        isWideDetail: Boolean = false,
+        startY: Float? = null,
+        endY: Float? = null
+    ): Brush =
+        buildSmoothBottomMaskBrush(
+            start = if (isWideDetail) DETAIL_WIDE_START else DETAIL_START,
+            startY = startY,
+            endY = endY
+        )
 
     fun flightBottomMaskBrush(
         heroTopAligned: Boolean,
@@ -420,7 +494,8 @@ object HeroFeatherSpec {
     ): Brush {
         val t = progress.coerceIn(0f, 1f)
         val s0 = if (heroTopAligned) HOME_PORTRAIT_START else HOME_WIDE_START
-        val start = s0 + (DETAIL_START - s0) * t
+        val s1 = if (heroTopAligned) DETAIL_START else DETAIL_WIDE_START
+        val start = s0 + (s1 - s0) * t
         return buildSmoothBottomMaskBrush(
             start = start,
             end = FEATHER_ZERO_END,
@@ -430,8 +505,8 @@ object HeroFeatherSpec {
     }
 
     fun topScrimBrush(isDark: Boolean, ambientCanvas: Color): Brush = Brush.verticalGradient(
-        0.00f to (if (isDark) Color.Black.copy(alpha = 0.24f) else ambientCanvas.copy(alpha = 0.13f)),
-        0.48f to (if (isDark) Color.Black.copy(alpha = 0.08f) else ambientCanvas.copy(alpha = 0.04f)),
+        0.00f to (if (isDark) Color.Black.copy(alpha = 0.22f) else ambientCanvas.copy(alpha = 0.06f)),
+        0.48f to (if (isDark) Color.Black.copy(alpha = 0.07f) else ambientCanvas.copy(alpha = 0.02f)),
         1.00f to Color.Transparent
     )
 
