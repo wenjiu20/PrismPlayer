@@ -1,5 +1,9 @@
 package com.prism.player.core.player
 
+import com.prism.player.core.network.PrismHttp
+import com.prism.player.core.network.SignedUrlSession
+import com.sun.net.httpserver.HttpServer
+import java.net.InetSocketAddress
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -44,5 +48,49 @@ class MpvRecoveryTest {
         assertTrue(retryPaused(false, true, false, true))
         assertFalse(retryPaused(true, true, null, true))
         assertTrue(retryPaused(true, false, true, true))
+    }
+
+    @Test fun streamLavfOptionsDisableMultipleRequestsWhenUnverified() {
+        assertTrue(mpvStreamLavfOptions(allowMultipleRequests = true).contains("multiple_requests=1"))
+        assertFalse(mpvStreamLavfOptions(allowMultipleRequests = false).contains("multiple_requests"))
+    }
+
+    @Test fun verifiedDirectReflectsResolvedCdnResponse() {
+        val origin = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val cdn = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val entry = "http://127.0.0.1:${origin.address.port}/stream"
+        val failEntry = "http://127.0.0.1:${origin.address.port}/fail"
+        val target = "http://127.0.0.1:${cdn.address.port}/file.mkv"
+        origin.createContext("/stream") {
+            it.responseHeaders.add("Location", target)
+            it.sendResponseHeaders(307, -1)
+            it.close()
+        }
+        origin.createContext("/fail") {
+            it.sendResponseHeaders(500, -1)
+            it.close()
+        }
+        cdn.createContext("/file.mkv") {
+            it.responseHeaders.add("Content-Range", "bytes 0-1/100")
+            it.sendResponseHeaders(206, 2)
+            it.responseBody.use { body -> body.write(byteArrayOf(1, 2)) }
+        }
+        try {
+            origin.start()
+            cdn.start()
+            val client = PrismHttp.builder().build()
+            val resolved = SignedUrlSession(client, entry).resolveDirectUrlForPlayback()
+            assertEquals(target, resolved.targetUrl)
+            assertTrue(resolved.verifiedDirect)
+
+            val nativeOpen = SignedUrlSession(client, entry).openWithNativeRedirects()
+            assertFalse(nativeOpen.verifiedDirect)
+
+            val failed = SignedUrlSession(client, failEntry).resolveDirectUrlForPlayback()
+            assertFalse(failed.verifiedDirect)
+        } finally {
+            origin.stop(0)
+            cdn.stop(0)
+        }
     }
 }

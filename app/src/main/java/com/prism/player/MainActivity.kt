@@ -87,6 +87,7 @@ import com.prism.player.core.player.DualEngineController
 import com.prism.player.core.player.EngineType
 import com.prism.player.core.player.HwdecMode
 import com.prism.player.core.player.MediaSource
+import com.prism.player.core.player.PlaybackStartup
 import com.prism.player.core.player.PlaybackRenderConfig
 import com.prism.player.core.player.RecentPlaybackItem
 import com.prism.player.core.player.ToneMappingMode
@@ -567,16 +568,6 @@ private fun PrismApp(
     var rootWindowSize by remember { mutableStateOf(IntSize.Zero) }
     var isResolvingPlaySource by remember { mutableStateOf(false) }
     val isPlayerOrTransitionActive = inPlayerScreen || activeFlight != null
-    LaunchedEffect(activeFlight?.id, state.firstFrameRendered, isResolvingPlaySource) {
-        val flight = activeFlight ?: return@LaunchedEffect
-        if (state.firstFrameRendered && !isResolvingPlaySource && flight.openedAtNs != null) {
-            val now = System.nanoTime()
-            val opened = flight.openedAtNs ?: return@LaunchedEffect
-            android.util.Log.i("PrismHUD", "[STARTUP] resolve=${flight.resolveMs}ms " +
-                "openToFrame=${(now - opened) / 1_000_000}ms total=${(now - flight.id) / 1_000_000}ms")
-            flight.openedAtNs = null
-        }
-    }
     LaunchedEffect(isPlayerOrTransitionActive) {
         if (!isPlayerOrTransitionActive) {
             activity.restoreSystemBrightness()
@@ -825,6 +816,7 @@ private fun PrismApp(
     }
 
     val playServerItem: (MediaItem, MediaServerConfig?, String?) -> Unit = { item, explicitServer, preferredMsId ->
+        val startup = PlaybackStartup("剧集播放")
         val resumeOverrideMs = item.resumeMs
         val detailFallbackItem = detailEntries.lastOrNull()?.item
         val resolvedLogoUrl = item.logoUrl?.takeIf { it.isNotBlank() }
@@ -844,17 +836,19 @@ private fun PrismApp(
         isResolvingPlaySource = true
         inPlayerScreen = true
         resolvePlayJob = scope.launch {
-            val resolved = serverStore.resolvePlaySource(item, explicitServer, preferredMsId) ?: serverStore.buildPlaySource(item)
+            val resolved = serverStore.resolvePlaySource(item, explicitServer, preferredMsId, startup) ?: serverStore.buildPlaySource(item)
             if (!inPlayerScreen) {
                 isResolvingPlaySource = false
                 return@launch
             }
             if (resolved != null) {
+                startup.sourceReady()
                 val targetEngine = controller.resolveTargetEngine(resolved, settings.enginePreference)
                 controller.applySettings(settings)
                 isResolvingPlaySource = false
                 controller.open(
                     source = resolved,
+                    startup = startup,
                     engineType = targetEngine,
                     startPositionMs = resumeOverrideMs,
                     autoFallbackToMpv = settings.enginePreference == com.prism.player.core.settings.EnginePreference.AUTO
@@ -875,6 +869,7 @@ private fun PrismApp(
         if (activeFlight != null || inPlayerScreen) {
             // Prevent rapid duplicate clicks while transition or player is active
         } else {
+            val startup = PlaybackStartup("点播")
             val resumeOverrideMs = item.resumeMs
             val detailFallbackItem = detailEntries.lastOrNull()?.item
             val resolvedLogoUrl = item.logoUrl?.takeIf { it.isNotBlank() }
@@ -931,22 +926,22 @@ private fun PrismApp(
             )
 
             resolvePlayJob = scope.launch {
-                val resolved = serverStore.resolvePlaySource(item, explicitServer, preferredMsId)
+                val resolved = serverStore.resolvePlaySource(item, explicitServer, preferredMsId, startup)
                     ?: serverStore.buildPlaySource(item)
                 if (activeFlight?.id != flight.id || flight.cancelRequested || flight.exitRequested) {
                     isResolvingPlaySource = false
                     return@launch
                 }
                 if (resolved != null) {
-                    flight.resolveMs = (System.nanoTime() - flight.id) / 1_000_000
+                    startup.sourceReady()
                     val openBlock: () -> Unit = {
                         if (activeFlight?.id == flight.id && !flight.cancelRequested && !flight.exitRequested) {
                             val targetEngine = controller.resolveTargetEngine(resolved, settings.enginePreference)
                             controller.applySettings(settings)
                             isResolvingPlaySource = false
-                            flight.openedAtNs = System.nanoTime()
                             controller.open(
                                 source = resolved,
+                                startup = startup,
                                 engineType = targetEngine,
                                 startPositionMs = resumeOverrideMs,
                                 autoFallbackToMpv = settings.enginePreference == com.prism.player.core.settings.EnginePreference.AUTO
@@ -1052,6 +1047,7 @@ private fun PrismApp(
     }
 
     val switchPlayerVersion: (MediaVersionOption) -> Unit = { ver ->
+        val startup = PlaybackStartup("切换版本")
         val currentPosMs = controller.state.value.positionMs
         activePlayerVersionId = ver.id
         activePlayingItem = ver.item
@@ -1065,18 +1061,20 @@ private fun PrismApp(
         activePlayerLogoItemId = ver.item.seriesId?.takeIf { it.isNotBlank() } ?: detailFallbackItem?.id ?: ver.item.id
         isResolvingPlaySource = true
         scope.launch {
-            val resolved = serverStore.resolvePlaySource(ver.item, ver.server, ver.mediaSourceId)
+            val resolved = serverStore.resolvePlaySource(ver.item, ver.server, ver.mediaSourceId, startup)
                 ?: serverStore.buildPlaySource(ver.item)
             if (!inPlayerScreen) {
                 isResolvingPlaySource = false
                 return@launch
             }
             if (resolved != null) {
+                startup.sourceReady()
                 val targetEngine = controller.resolveTargetEngine(resolved, settings.enginePreference)
                 controller.applySettings(settings)
                 isResolvingPlaySource = false
                 controller.open(
                     source = resolved,
+                    startup = startup,
                     engineType = targetEngine,
                     startPositionMs = currentPosMs,
                     autoFallbackToMpv = settings.enginePreference == com.prism.player.core.settings.EnginePreference.AUTO

@@ -17,7 +17,7 @@ import java.util.TimeZone
  * Keep ZERO android.* / org.json.* imports in this file so RangeProbe.ps1 compiles and
  * exercises the exact production implementation directly.
  */
-private const val PRISM_FALLBACK_USER_AGENT = "Prism/0.15.126 (Android)"
+private const val PRISM_FALLBACK_USER_AGENT = "Prism/0.15.127 (Android)"
 
 @Volatile
 private var configuredPrismCoreUserAgent: String = PRISM_FALLBACK_USER_AGENT
@@ -246,7 +246,8 @@ sealed class RefreshResult {
 data class DirectAuthProbeResult(
     val targetUrl: String,
     val allowAuthHeader: Boolean,
-    val warningMessage: String? = null
+    val warningMessage: String? = null,
+    val verifiedDirect: Boolean = false
 )
 
 class SignedUrlSession(
@@ -328,7 +329,7 @@ class SignedUrlSession(
             currentUrl != entryUrl &&
             !SignedUrlExpiry.isNearExpiry(currentUrl, resolvedAtMs)
         ) {
-            return DirectAuthProbeResult(targetUrl = currentUrl, allowAuthHeader = false)
+            return DirectAuthProbeResult(targetUrl = currentUrl, allowAuthHeader = false, verifiedDirect = true)
         }
         val req = Request.Builder().url(entryUrl).apply {
             tag(EntryOriginTag::class.java, EntryOriginTag(entryUrl))
@@ -361,14 +362,16 @@ class SignedUrlSession(
                         allowAuthHeader = false,
                         warningMessage = if (checkAuthHeader) {
                             "检测到跨域 302 跳转，已自动剥离 MPV 全局 Authorization 请求头"
-                        } else null
+                        } else null,
+                        verifiedDirect = resp.code in 200..299
                     )
                 }
                 if (resp.code == 200 || resp.code == 206) {
                     recordResolvedUrl(finalUrl)
                     return DirectAuthProbeResult(
                         targetUrl = finalUrl,
-                        allowAuthHeader = checkAuthHeader
+                        allowAuthHeader = checkAuthHeader,
+                        verifiedDirect = true
                     )
                 }
                 DirectAuthProbeResult(

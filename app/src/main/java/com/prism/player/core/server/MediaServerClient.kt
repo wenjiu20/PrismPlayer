@@ -2,6 +2,7 @@ package com.prism.player.core.server
 
 import android.util.Log
 import com.prism.player.core.player.MediaSource
+import com.prism.player.core.player.PlaybackStartup
 import kotlinx.coroutines.async
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -1366,10 +1367,11 @@ class MediaServerClient {
     suspend fun resolvePlaySource(
         server: MediaServerConfig,
         item: MediaItem,
-        preferredMediaSourceId: String? = null
+        preferredMediaSourceId: String? = null,
+        startup: PlaybackStartup? = null
     ): MediaSource = withContext(Dispatchers.IO) {
         if (server.protocol == ServerProtocol.FEINIU) {
-            return@withContext feiniuClient.resolvePlaySource(server, item)
+            return@withContext feiniuClient.resolvePlaySource(server, item, startup)
         }
         val title = if (!item.seriesName.isNullOrBlank() && item.episodeNumber != null) {
             "${item.seriesName} · E${item.episodeNumber} ${item.name}"
@@ -1421,6 +1423,7 @@ class MediaServerClient {
                 item.filePath.isNullOrBlank())
 
         if (skipPlaybackProbe) {
+            startup?.skippedInfo()
             Log.i("PrismHUD", "[STRM-FAST] 跳过 /PlaybackInfo 探测，直出静态流: $title")
         } else runCatching {
             val req = Request.Builder()
@@ -1428,14 +1431,17 @@ class MediaServerClient {
                 .apply { applyAuth(this, server) }
                 .post(deviceProfileBody.toRequestBody(jsonType))
                 .build()
-            client.newCall(req).execute().use { resp ->
+            fun fetchInfo() = client.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) {
                     Log.w("PrismHUD", "PlaybackInfo HTTP ${resp.code} for ${item.name}, using Static=true fallback")
-                    return@use
-                }
-                val root = JSONObject(resp.body?.string().orEmpty())
-                val sources = root.optJSONArray("MediaSources") ?: return@use
-                if (sources.length() == 0) return@use
+                    null
+                } else resp.body?.string()
+            }
+            val payload = if (startup == null) fetchInfo() else startup.playbackInfo { fetchInfo() }
+            payload?.let {
+                val root = JSONObject(it)
+                val sources = root.optJSONArray("MediaSources") ?: return@let
+                if (sources.length() == 0) return@let
                 var ms = sources.getJSONObject(0)
                 if (!preferredMediaSourceId.isNullOrBlank()) {
                     for (i in 0 until sources.length()) {
@@ -1531,7 +1537,9 @@ class MediaServerClient {
         // 模块四：302 重定向开关（关闭 = 起播前先解析跳转后的最终直链再交给播放内核；同时保留稳定入口 entryUri 供签名过期续期）
         val originalEntryUrl = finalUrl
         if (!server.follow302) {
-            resolveFinalRedirectUrl(finalUrl, customUa, customHeaders)?.let { resolvedUrl ->
+            fun resolve() = resolveFinalRedirectUrl(finalUrl, customUa, customHeaders)
+            val direct = if (startup == null) resolve() else startup.manualResolve { resolve() }
+            direct?.let { resolvedUrl ->
                 Log.i("PrismHUD", "[302-OFF] 已预先解析最终直链")
                 finalUrl = resolvedUrl
             }
@@ -1565,7 +1573,11 @@ class MediaServerClient {
         MediaSource(
             uri = finalUrl,
             entryUri = originalEntryUrl,
-            allowNativeRedirects = server.follow302 && !server.strmRewriteEnabled,
+            // Do not pass pre-redirect 302/307 entry URLs directly to libmpv: FFmpeg's http.c
+            // corrupts EOF-to-start seeks with HTTP 404 when multiple_requests=1 is active, and
+            // repeats 307 round-trips on every header/Cues seek. Parallel OkHttp pre-resolve
+            // via the shared PrismHttp pool resolves the final CDN URL once upfront.
+            allowNativeRedirects = false,
             displayName = title,
             userAgent = customUa,
             authorization = "",
@@ -1808,7 +1820,11 @@ class MediaServerClient {
         return MediaSource(
             uri = streamUrl,
             entryUri = streamUrl,
-            allowNativeRedirects = server.follow302 && !server.strmRewriteEnabled,
+            // Do not pass pre-redirect 302/307 entry URLs directly to libmpv: FFmpeg's http.c
+            // corrupts EOF-to-start seeks with HTTP 404 when multiple_requests=1 is active, and
+            // repeats 307 round-trips on every header/Cues seek. Parallel OkHttp pre-resolve
+            // via the shared PrismHttp pool resolves the final CDN URL once upfront.
+            allowNativeRedirects = false,
             displayName = title,
             userAgent = customUa,
             authorization = "",

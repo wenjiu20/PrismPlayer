@@ -4,6 +4,7 @@ import android.content.Context
 import com.prism.player.core.metadata.MultiSourceRatings
 import com.prism.player.core.metadata.RatingProvider
 import com.prism.player.core.player.MediaSource
+import com.prism.player.core.player.PlaybackStartup
 import com.prism.player.core.settings.SourceSelectStrategy
 import com.prism.player.ui.components.PosterOriginBounds
 import org.json.JSONObject
@@ -1297,7 +1298,8 @@ class MediaServerStore(context: Context) {
     suspend fun resolvePlaySource(
         item: MediaItem,
         explicitServer: MediaServerConfig? = null,
-        preferredMediaSourceId: String? = null
+        preferredMediaSourceId: String? = null,
+        startup: PlaybackStartup? = null
     ): MediaSource? {
         val server = explicitServer
             ?: repo.servers.value.firstOrNull { it.id == item.serverId }
@@ -1308,7 +1310,7 @@ class MediaServerStore(context: Context) {
         if (route.activeLineIndex != latest.activeLineIndex && repo.servers.value.firstOrNull { it.id == latest.id } == latest) {
             repo.upsert(route, setActive = false)
         }
-        return client.resolvePlaySource(route, item, preferredMediaSourceId)
+        return client.resolvePlaySource(route, item, preferredMediaSourceId, startup)
     }
 
     suspend fun resolveDownloadSource(

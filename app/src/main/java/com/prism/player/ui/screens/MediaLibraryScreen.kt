@@ -331,14 +331,15 @@ fun MediaLibraryScreen(
         hasContent = (effectiveShowHero && activeHeroItem != null) ||
             (effectiveShowContinue && serverResumeItems.isNotEmpty()) || libraryShelves.isNotEmpty(),
         posterReady = !effectiveShowHero || activeHeroItem == null || currentReady,
-        dragging = listDragged || heroDragged
+        dragging = listDragged || heroDragged,
+        replayKey = activeServer?.id
     )
     val prefetchedHeroKeys = remember(heroIdsKey, isWideHero) { mutableSetOf<String>() }
     LaunchedEffect(heroIdsKey, isWideHero, currentReady, heroPosterVisible, effectiveShowHero, pagerState.settledPage, pagerState.isScrollInProgress) {
         if (!currentReady || !heroPosterVisible || !effectiveShowHero || serverHeroItems.isEmpty()) return@LaunchedEffect
         if (pagerState.isScrollInProgress || pagerState.currentPage != pagerState.settledPage) return@LaunchedEffect
         kotlinx.coroutines.delay(300L)
-        if (!isWideHero && activeHeroItem != null) {
+        if (!isWideHero) {
             val detailBackdropUrl = com.prism.player.core.player.PosterQualityLogic.upgradeEmbyImageUrl(
                 activeHeroItem.heroBackdropUrl.ifBlank { activeHeroItem.backdropUrl },
                 com.prism.player.core.player.PosterQualityLogic.HERO_BACKDROP_MAX_WIDTH, 92
@@ -705,9 +706,9 @@ fun MediaLibraryScreen(
                                                         } else heroHeightPx
                                                         val p = (offset / heroHeightPx).coerceIn(0f, 1f)
                                                         translationY = offset * 0.22f
-                                                        val entering = 1f - homeEntranceFraction(entrance, 0f, 590f)
-                                                        alpha = 1f - entering * .66f
-                                                        scaleX = 1f + entering * .078f + p * 0.03f + pull.distanceFraction.coerceAtMost(1.5f) * .04f
+                                                        val entering = 1f - homeEntranceFraction(entrance, 0f, 640f)
+                                                        alpha = 1f - entering * 0.88f
+                                                        scaleX = 1f + entering * 0.10f + p * 0.03f + pull.distanceFraction.coerceAtMost(1.5f) * .04f
                                                         scaleY = scaleX
                                                     }
                                             ) {
@@ -782,8 +783,8 @@ fun MediaLibraryScreen(
                                             .align(if (isTabletLandscape) Alignment.BottomStart else Alignment.BottomCenter)
                                             .then(if (isTabletLandscape) Modifier.widthIn(max = 560.dp).fillMaxWidth() else Modifier.fillMaxWidth())
                                             .graphicsLayer {
-                                                val reveal = homeEntranceFraction(entrance, 85f, 450f)
-                                                translationY = (1f - reveal) * 18.dp.toPx()
+                                                val reveal = homeEntranceFraction(entrance, 130f, 480f)
+                                                translationY = (1f - reveal) * 28.dp.toPx()
                                                 alpha = reveal * com.prism.player.core.player.HeroTransitionMath.pagerTextAlpha(
                                                     pagerState.currentPageOffsetFraction
                                                 )
@@ -1029,13 +1030,15 @@ fun MediaLibraryScreen(
                     if (effectiveShowContinue) {
                         item(key = "home_continue_watching_${activeServer?.id ?: "default"}") {
                     Spacer(modifier = Modifier.height(4.dp))
-                    SectionHeaderRow(
-                        title = "继续观看",
-                        trailingText = null,
-                        textPrimary = textPrimary,
-                        textSecondary = textSecondary,
-                        onClick = onOpenContinueWatching
-                    )
+                    Box(modifier = Modifier.sectionHeaderEntrance(entrance, row)) {
+                        SectionHeaderRow(
+                            title = "继续观看",
+                            trailingText = null,
+                            textPrimary = textPrimary,
+                            textSecondary = textSecondary,
+                            onClick = onOpenContinueWatching
+                        )
+                    }
                     Spacer(modifier = Modifier.height(10.dp))
 
                     if (serverResumeItems.isNotEmpty()) {
@@ -1263,7 +1266,10 @@ fun MediaLibraryScreen(
                 item(key = "home_my_media_${activeServer?.id ?: "default"}") {
                     Column(modifier = Modifier.padding(top = 22.dp)) {
                         Row(
-                            modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .sectionHeaderEntrance(entrance, row)
+                                .padding(horizontal = 18.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
@@ -1356,13 +1362,15 @@ fun MediaLibraryScreen(
                         if (shelf != null && shelf.items.isNotEmpty() && settings.showHomeCategoryShelves && moduleKey !in serverLayout.hiddenModuleKeys) {
                             item(key = "home_shelf_${shelf.view.id}", contentType = "shelf") {
                                 Column(modifier = Modifier.padding(top = 24.dp)) {
-                                    SectionHeaderRow(
-                                        title = shelf.view.name,
-                                        trailingText = "${shelf.totalCount}",
-                                        textPrimary = textPrimary,
-                                        textSecondary = textSecondary,
-                                        onClick = { onOpenBrowseView(shelf.view) }
-                                    )
+                                    Box(modifier = Modifier.sectionHeaderEntrance(entrance, row)) {
+                                        SectionHeaderRow(
+                                            title = shelf.view.name,
+                                            trailingText = "${shelf.totalCount}",
+                                            textPrimary = textPrimary,
+                                            textSecondary = textSecondary,
+                                            onClick = { onOpenBrowseView(shelf.view) }
+                                        )
+                                    }
                                     Spacer(modifier = Modifier.height(10.dp))
                                     LazyRow(
                                         contentPadding = PaddingValues(horizontal = 18.dp),

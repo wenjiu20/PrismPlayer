@@ -9,6 +9,7 @@ import android.util.Log
 import android.view.Surface
 import com.prism.player.core.network.CrossOriginAuthStrippingInterceptor
 import com.prism.player.core.network.DirectAuthProbeResult
+import com.prism.player.core.network.PrismHttp
 import com.prism.player.core.network.RefreshResult
 import com.prism.player.core.network.SignedUrlExpiry
 import com.prism.player.core.network.SignedUrlSession
@@ -37,6 +38,13 @@ import java.io.File
 import java.io.InputStreamReader
 import java.util.Locale
 
+internal fun mpvStreamLavfOptions(allowMultipleRequests: Boolean): String =
+    if (allowMultipleRequests) {
+        "reconnect=1,reconnect_streamed=1,reconnect_delay_max=5,multiple_requests=1,tcp_nodelay=1"
+    } else {
+        "reconnect=1,reconnect_streamed=1,reconnect_delay_max=5,tcp_nodelay=1"
+    }
+
 class MpvPlaybackEngine : PlaybackEngine {
     override val engineType: EngineType = EngineType.MPV
 
@@ -61,6 +69,16 @@ class MpvPlaybackEngine : PlaybackEngine {
     private var appContext: Context? = null
     @Volatile
     private var mpv: MPVLib? = null
+
+    /** 由 DualEngineController 在每次 open/切核前注入本次起播尝试；finished 后自动失效，无需手动清理。 */
+    @Volatile
+    internal var startup: StartupAttempt? = null
+
+    /** libmpv 没有「已渲染首帧」回调，首帧时刻只能由事件推断，报告里会标注为估算值。 */
+    private fun noteStartupFirstFrame() {
+        val attempt = startup ?: return
+        attempt.firstFrame(estimated = true)
+    }
     private var activePfd: ParcelFileDescriptor? = null
     private var attachedSurface: Surface? = null
     private var surfaceWidth: Int = 0
@@ -111,7 +129,7 @@ class MpvPlaybackEngine : PlaybackEngine {
     @Volatile
     private var pendingRestore: MpvRenewalRestore? = null
     private val mpvRenewalHttpClient: OkHttpClient by lazy {
-        OkHttpClient.Builder()
+        PrismHttp.builder()
             .addNetworkInterceptor(CrossOriginAuthStrippingInterceptor { activeUrlSession?.entryUrl })
             .followRedirects(true)
             .followSslRedirects(true)
@@ -203,6 +221,7 @@ class MpvPlaybackEngine : PlaybackEngine {
                 }
                 MPVLib.MpvEvent.MPV_EVENT_FILE_LOADED -> {
                     fileLoadedForCurrentOpen = true
+                    startup?.let { if (it.fileLoadedMs == null) it.fileLoadedMs = it.elapsed() }
                     Log.i("PrismHUD", "MPV loaded in ${android.os.SystemClock.elapsedRealtime() - openStartedMs}ms")
                     networkFailure = null
                     // Immediately clear start property so it never pollutes the next movie/file.
@@ -312,6 +331,7 @@ class MpvPlaybackEngine : PlaybackEngine {
                         ?: runCatching { mpv?.getPropertyInt("video-params/w") }.getOrNull()
                         ?: 0
                     val markFirstFrame = fileLoadedForCurrentOpen && videoW > 0
+                    val wasRendered = _state.value.firstFrameRendered
                     _state.update {
                         it.copy(
                             isBuffering = false,
@@ -321,6 +341,7 @@ class MpvPlaybackEngine : PlaybackEngine {
                             firstFrameRendered = it.firstFrameRendered || markFirstFrame
                         )
                     }
+                    if (!wasRendered && markFirstFrame) noteStartupFirstFrame()
                     scope.launch { refreshDiagnostics() }
                 }
                 MPVLib.MpvEvent.MPV_EVENT_END_FILE -> {
@@ -398,6 +419,9 @@ class MpvPlaybackEngine : PlaybackEngine {
                                         )
                                         Log.i("PrismHUD", "[MPV-RENEW] $reason 续期成功，重载至 ${redactSensitiveUrl(newUrl)} (pos=${curPos}ms, paused=$snapshotPaused)")
                                         addLog("info", "mpv-renew", "签名直链续期成功，重载至 ${redactSensitiveUrl(newUrl)} (pos=${curPos}ms)")
+                                        runCatching {
+                                            mpv?.setPropertyString("stream-lavf-o", mpvStreamLavfOptions(allowMultipleRequests = true))
+                                        }
                                         mpv?.command(arrayOf("loadfile", newUrl, "replace"))
                                         mpv?.setPropertyBoolean("pause", snapshotPaused)
                                     }
@@ -486,13 +510,16 @@ class MpvPlaybackEngine : PlaybackEngine {
                 "track-list/count" -> scope.launch { refreshTracks() }
                 "video-params/w" -> {
                     val w = value.toInt()
+                    val wasRendered = _state.value.firstFrameRendered
+                    val readyNow = fileLoadedForCurrentOpen && playbackRestartedForCurrentOpen &&
+                        !_state.value.isBuffering && w > 0
                     _state.update {
-                        val readyNow = fileLoadedForCurrentOpen && playbackRestartedForCurrentOpen && !it.isBuffering && w > 0
                         it.copy(
                             videoWidth = w,
                             firstFrameRendered = it.firstFrameRendered || readyNow
                         )
                     }
+                    if (!wasRendered && readyNow) noteStartupFirstFrame()
                 }
                 "video-params/h" -> _state.update { it.copy(videoHeight = value.toInt()) }
             }
@@ -505,14 +532,17 @@ class MpvPlaybackEngine : PlaybackEngine {
                     if (renewalCountForCurrentPos > 0 && lastRenewalPosMs >= 0L && ms >= lastRenewalPosMs + 10_000L) {
                         renewalCountForCurrentPos = 0
                     }
+                    val beforePos = _state.value
+                    val readyNow = fileLoadedForCurrentOpen && playbackRestartedForCurrentOpen &&
+                        !beforePos.firstFrameRendered && !beforePos.isBuffering &&
+                        beforePos.videoWidth > 0 && value > 0.0
                     _state.update {
-                        val readyNow = fileLoadedForCurrentOpen && playbackRestartedForCurrentOpen &&
-                            !it.firstFrameRendered && !it.isBuffering && it.videoWidth > 0 && value > 0.0
                         it.copy(
                             positionMs = ms,
                             firstFrameRendered = it.firstFrameRendered || readyNow
                         )
                     }
+                    if (readyNow) noteStartupFirstFrame()
                 }
                 "duration" -> _state.update { it.copy(durationMs = (value * 1000.0).toLong().coerceAtLeast(0L)) }
                 "speed" -> _state.update { it.copy(speed = value.toFloat()) }
@@ -744,7 +774,7 @@ class MpvPlaybackEngine : PlaybackEngine {
             instance.setOptionString("tls-verify", "no")
             instance.setOptionString("ytdl", "no")
             instance.setOptionString("network-timeout", "45")
-            instance.setOptionString("stream-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_delay_max=5,multiple_requests=1,tcp_nodelay=1")
+            instance.setOptionString("stream-lavf-o", mpvStreamLavfOptions(allowMultipleRequests = false))
 
             instance.setOptionString("msg-level", "all=warn,cplayer=info,vd=info,vo=info")
             instance.addLogObserver(logObserver)
@@ -1172,7 +1202,7 @@ class MpvPlaybackEngine : PlaybackEngine {
                     putAll(source.customHeaders)
                     if (source.authorization.isNotBlank()) put("Authorization", source.authorization)
                 }
-                val (targetUri, allowGlobalAuth) = if (isRemoteHttp) {
+                val (targetUri, allowGlobalAuth, verifiedDirect) = if (isRemoteHttp) {
                     val resolveStartMs = android.os.SystemClock.elapsedRealtime()
                     val activePre = pendingPreResolve
                     val curPreSeq = preResolveSeq.get()
@@ -1206,6 +1236,10 @@ class MpvPlaybackEngine : PlaybackEngine {
                     }
                     activeUrlSession = session
                     val resolveElapsed = android.os.SystemClock.elapsedRealtime() - resolveStartMs
+                    startup?.let { attempt ->
+                        if (attempt.preResolveWaitMs == null) attempt.preResolveWaitMs = resolveElapsed
+                        attempt.nativeRedirects = session.nativeRedirects
+                    }
                     val redirected = !sameOrigin(resolved.targetUrl, entryUrl)
                     PrismDiagLog.log(
                         "MPV-PRERESOLVE",
@@ -1215,9 +1249,9 @@ class MpvPlaybackEngine : PlaybackEngine {
                         Log.w("PrismHUD", "[MPV-AUTH] $warn")
                         addLog("warn", "http", warn)
                     }
-                    resolved.targetUrl to resolved.allowAuthHeader
+                    Triple(resolved.targetUrl, resolved.allowAuthHeader, resolved.verifiedDirect)
                 } else {
-                    rawTargetUri to false
+                    Triple(rawTargetUri, false, true)
                 }
                 if (openSeq.get() != mySeq) return@launch
                 lastEffectiveTargetUri = targetUri
@@ -1353,6 +1387,9 @@ class MpvPlaybackEngine : PlaybackEngine {
                         diskCachedRanges = emptyList(),
                         diskCacheActive = activeDiskCacheEnabled
                     )
+                }
+                runCatching {
+                    instance.setPropertyString("stream-lavf-o", mpvStreamLavfOptions(allowMultipleRequests = verifiedDirect))
                 }
                 runCatching { instance.setPropertyBoolean("mute", false) }
                 instance.command(arrayOf("loadfile", targetUri, "replace"))

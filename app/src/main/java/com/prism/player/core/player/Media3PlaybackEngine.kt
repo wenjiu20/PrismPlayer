@@ -149,6 +149,14 @@ class Media3PlaybackEngine(private val screenPixelCount: () -> Int = { 1920 * 10
 
     internal var sessionAssRenderMode = AssRenderMode.CANVAS
 
+    /** 由 DualEngineController 在每次 open/切核前注入本次起播尝试；finished 后自动失效，无需手动清理。 */
+    @Volatile
+    internal var startup: StartupAttempt? = null
+
+    /** 仅供 OkHttp 网络拦截器读取：只统计当前这一次起播尝试的请求。 */
+    @Volatile
+    private var activeStartupAttempt: StartupAttempt? = null
+
     private fun createAssHandler(type: AssRenderType, pixelLimit: Int) = AssHandler(
         type,
         AssHandlerConfig(cacheSize = 64, maxRenderPixels = pixelLimit)
@@ -332,6 +340,34 @@ class Media3PlaybackEngine(private val screenPixelCount: () -> Int = { 1920 * 10
             .addNetworkInterceptor(CrossOriginAuthStrippingInterceptor {
                 activeUrlSession?.entryUrl ?: _state.value.currentSource?.entryUri?.ifBlank { _state.value.currentSource?.uri }
             })
+            // 起播探测：只记录当前尝试的第一个成功非空响应，重定向与首字节时间，不预读、不改行为。
+            .addNetworkInterceptor { chain ->
+                val tracker = activeStartupAttempt?.request()
+                val resp = chain.proceed(chain.request())
+                if (tracker == null) return@addNetworkInterceptor resp
+                if (resp.code in 300..399) {
+                    tracker.redirect()
+                    return@addNetworkInterceptor resp
+                }
+                if (!resp.isSuccessful) return@addNetworkInterceptor resp
+                val startupBody = resp.body ?: return@addNetworkInterceptor resp
+                val firstByteSource = object : okio.ForwardingSource(startupBody.source()) {
+                    override fun read(sink: okio.Buffer, byteCount: Long): Long {
+                        val read = super.read(sink, byteCount)
+                        if (read > 0L) tracker.firstByte()
+                        return read
+                    }
+                }
+                resp.newBuilder()
+                    .body(
+                        object : okhttp3.ResponseBody() {
+                            override fun contentType() = startupBody.contentType()
+                            override fun contentLength() = startupBody.contentLength()
+                            override fun source() = firstByteSource.buffer()
+                        }
+                    )
+                    .build()
+            }
             .addNetworkInterceptor { chain ->
                 val resp = chain.proceed(chain.request())
                 val body = resp.body ?: return@addNetworkInterceptor resp
@@ -1085,6 +1121,7 @@ class Media3PlaybackEngine(private val screenPixelCount: () -> Int = { 1920 * 10
             player.volume = 1f
             player.playbackParameters = PlaybackParameters(initSpeed)
             applyInitialSubtitleTrackPolicy(player)
+            activeStartupAttempt = startup
             player.setMediaSource(mediaSourceFactory.createMediaSource(mediaItem), startPositionMs.coerceAtLeast(0L))
             player.prepare()
             player.playWhenReady = !startPaused
@@ -1123,6 +1160,7 @@ class Media3PlaybackEngine(private val screenPixelCount: () -> Int = { 1920 * 10
     override fun stop() {
         openSeq.incrementAndGet()
         stopBackgroundDiskPrefetch()
+        activeStartupAttempt = null
         activeUrlSession?.cancel()
         activeUrlSession = null
         fallbackPrepareAttemptedForSeq = -1L
@@ -1973,7 +2011,9 @@ class Media3PlaybackEngine(private val screenPixelCount: () -> Int = { 1920 * 10
         }
 
         override fun onRenderedFirstFrame() {
+            val wasRendered = _state.value.firstFrameRendered
             _state.update { it.copy(firstFrameRendered = true) }
+            if (!wasRendered) startup?.firstFrame(estimated = false)
         }
 
         override fun onPlayerError(error: PlaybackException) {
@@ -2105,6 +2145,7 @@ class Media3PlaybackEngine(private val screenPixelCount: () -> Int = { 1920 * 10
                 else -> playbackState.toString()
             }
             if (playbackState == Player.STATE_READY) {
+                startup?.let { if (it.fileLoadedMs == null) it.fileLoadedMs = it.elapsed() }
                 checkAudioTracksPlayable()
             }
             if (playbackState == Player.STATE_ENDED || playbackState == Player.STATE_IDLE) {
@@ -2156,6 +2197,7 @@ class Media3PlaybackEngine(private val screenPixelCount: () -> Int = { 1920 * 10
             initializationDurationMs: Long
         ) {
             videoDecoderName = decoderName
+            startup?.let { if (it.decoderInitMs == null) it.decoderInitMs = it.elapsed() }
             Log.i("PrismHUD", "Media3 decoder initialized: $decoderName")
             addLog("info", "media3", "视频解码器: $decoderName")
         }

@@ -323,14 +323,24 @@ class DualEngineController(screenPixelCount: () -> Int = { 1920 * 1080 }) {
         activeEngine().detachSurface()
     }
 
+    private var activeStartup: PlaybackStartup? = null
+
+    private fun measureAttempt(engine: EngineType) {
+        val attempt = activeStartup?.begin(engine)
+        if (engine == EngineType.MEDIA3) media3Engine.startup = attempt else mpvEngine.startup = attempt
+    }
+
     fun open(
         source: MediaSource,
         engineType: EngineType = _activeEngineType.value,
         startPositionMs: Long = 0L,
         autoFallbackToMpv: Boolean = false,
-        startPaused: Boolean = false
+        startPaused: Boolean = false,
+        startup: PlaybackStartup = PlaybackStartup(if (source.isLocalUri) "本地打开" else "直接打开")
     ) {
         val ctx = appContext ?: return
+        if (activeStartup !== startup) activeStartup?.cancel()
+        activeStartup = startup
         // 整次播放（包括中途切核）使用打开片源时的字幕渲染方式。
         media3Engine.sessionAssRenderMode = lastAppliedSettings.assRenderMode
         setSelection(if (autoFallbackToMpv) EnginePreference.AUTO
@@ -430,10 +440,12 @@ class DualEngineController(screenPixelCount: () -> Int = { 1920 * 1080 }) {
                     source
                 }
                 activeEffectiveSource = targetSource
+                measureAttempt(effectiveEngine)
                 activeEngine().open(targetSource, startPositionMs, startPaused)
                 upsertRecent(source, startPositionMs, 0L, effectiveEngine)
             } else {
                 activeEffectiveSource = source
+                measureAttempt(engineType)
                 if (engineType == EngineType.MPV && knownP5Rejection(source)) {
                     mpvEngine.openForDvP5ToneMap(source, startPositionMs, startPaused)
                 } else activeEngine().open(source, startPositionMs, startPaused)
@@ -578,6 +590,7 @@ class DualEngineController(screenPixelCount: () -> Int = { 1920 * 1080 }) {
                 origSource
             }
             activeEffectiveSource = target
+            measureAttempt(EngineType.MPV)
             mpvEngine.open(target, resumePosMs)
             upsertRecent(origSource, resumePosMs, 0L, EngineType.MPV)
         }
@@ -665,6 +678,7 @@ class DualEngineController(screenPixelCount: () -> Int = { 1920 * 1080 }) {
 
         if (targetEffective != null) {
             // Set tuning BEFORE open() so async open() applies speed/delays atomically without zeroing them.
+            measureAttempt(target)
             next.setPendingTransferTuning(resumeSpeed, resumeAudioDelay, resumeSubDelay)
             if (target == EngineType.MPV && protectP5) {
                 mpvEngine.openForDvP5ToneMap(targetEffective, resumePos, wasPaused)
@@ -720,6 +734,8 @@ class DualEngineController(screenPixelCount: () -> Int = { 1920 * 1080 }) {
 
     /** 退出播放页时彻底停止当前播放引擎与 ISO 代理，防止后台残留抢占带宽与解码器。 */
     fun stopPlayback(clearSessionEnhancements: Boolean = true, clearDiskCache: Boolean = true) {
+        activeStartup?.cancel()
+        activeStartup = null
         openSessionSeq.incrementAndGet()
         openJob?.cancel()
         openJob = null

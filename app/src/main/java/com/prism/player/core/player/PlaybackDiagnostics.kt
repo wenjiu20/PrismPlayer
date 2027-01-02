@@ -90,6 +90,9 @@ object PlaybackDiagnostics {
             appendLine("渲染状态: $renderSummary")
             appendLine("--- 最近错误/警告日志 (最多 50 行) ---")
             append(logText)
+            appendLine()
+            appendLine("--- 最近起播首帧耗时 (最多 3 次) ---")
+            append(StartupReportFormatter.text(StartupHistory.reports.value.take(3)))
         }
 
         PlaybackDiagnosticReport(

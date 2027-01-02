@@ -134,6 +134,8 @@ import com.prism.player.core.player.EngineType
 import com.prism.player.core.player.HwdecMode
 import com.prism.player.core.player.MediaSource
 import com.prism.player.core.player.PlaybackRenderConfig
+import com.prism.player.core.player.StartupHistory
+import com.prism.player.core.player.StartupReportFormatter
 import com.prism.player.core.player.ResumeSeekMode
 import com.prism.player.core.player.ToneMappingMode
 import com.prism.player.core.player.VoPreset
@@ -2529,6 +2531,33 @@ private fun DiagnosticsLabContent(
     }
 
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        SettingsCard("起播首帧探测") {
+            val startupReports by StartupHistory.reports.collectAsState()
+            if (startupReports.isEmpty()) {
+                Text(
+                    "暂无记录：播放任意片源后，这里会显示从点击到首帧的分阶段耗时（最多保留最近 10 次）。",
+                    color = textSecondary,
+                    fontSize = 12.sp
+                )
+            } else {
+                startupReports.forEach { report ->
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        StartupReportFormatter.lines(report).forEach { line ->
+                            Text(
+                                line,
+                                color = textSecondary,
+                                fontSize = 10.5.sp,
+                                lineHeight = 14.sp,
+                                fontFamily = FontFamily.Monospace
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                }
+                GlassChip("清空记录", false, { StartupHistory.clear() })
+            }
+        }
+
         SettingsCard("内核能力状态") {
             Text("${capabilities.mpvVersion}  |  ${capabilities.ffmpegVersion}", color = textSecondary, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
             Spacer(Modifier.height(8.dp))

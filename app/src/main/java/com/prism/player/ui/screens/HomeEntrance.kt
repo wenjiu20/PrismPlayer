@@ -8,17 +8,19 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
-import androidx.compose.ui.platform.LocalWindowInfo
-import kotlinx.coroutines.CompletableDeferred
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.atomic.AtomicBoolean
@@ -35,8 +37,8 @@ class HomeLaunch(restored: Boolean) {
     }
 }
 
-private val settle = CubicBezierEasing(.24f, .08f, .20f, 1f)
-private const val DURATION_MS = 730
+private val settle = CubicBezierEasing(0.16f, 1f, 0.30f, 1f)
+private const val DURATION_MS = 920
 
 @Composable
 internal fun rememberHomeEntrance(
@@ -44,26 +46,42 @@ internal fun rememberHomeEntrance(
     active: Boolean,
     hasContent: Boolean,
     posterReady: Boolean,
-    dragging: Boolean
+    dragging: Boolean,
+    replayKey: Any? = null
 ): State<Float>? {
-    val clock = remember(launch) { if (launch.consumed.get()) null else Animatable(0f) } ?: return null
-    var finished by remember(launch) { mutableStateOf(false) }
+    var lastReplayKey by remember(launch) { mutableStateOf(replayKey) }
+    var replayNonce by remember(launch) { mutableIntStateOf(0) }
+    if (replayKey != lastReplayKey) {
+        if (lastReplayKey != null && replayKey != null) {
+            replayNonce++
+        }
+        lastReplayKey = replayKey
+    }
+
+    val clock = remember(launch, replayNonce) {
+        if (replayNonce == 0 && launch.consumed.get()) null else Animatable(0f)
+    } ?: return null
+    var finished by remember(launch, replayNonce) { mutableStateOf(false) }
     if (finished) return null
     val window = LocalWindowInfo.current
     val ready by rememberUpdatedState(hasContent)
     val imageReady by rememberUpdatedState(posterReady)
-    LaunchedEffect(launch, active, dragging) {
-        if (!active || dragging || !launch.consumed.compareAndSet(false, true)) {
+    LaunchedEffect(launch, replayNonce, active, dragging) {
+        val isColdStart = replayNonce == 0
+        if (!active || dragging || (isColdStart && !launch.consumed.compareAndSet(false, true))) {
             finished = true
             return@LaunchedEffect
         }
         try {
-            snapshotFlow { window.isWindowFocused }.first { it }
-            launch.awaitSplash()
+            if (isColdStart) {
+                snapshotFlow { window.isWindowFocused }.first { it }
+                launch.awaitSplash()
+            }
             if (withTimeoutOrNull(1200L) { snapshotFlow { ready }.first { it } } != true) return@LaunchedEffect
             // Never hold the shelves behind a slow image request.
-            withTimeoutOrNull(220L) { snapshotFlow { imageReady }.first { it } }
+            withTimeoutOrNull(240L) { snapshotFlow { imageReady }.first { it } }
             repeat(2) { withFrameNanos { } }
+            if (isColdStart) delay(40L)
             clock.animateTo(DURATION_MS.toFloat(), tween(DURATION_MS, easing = LinearEasing))
         } finally {
             finished = true
@@ -77,16 +95,26 @@ internal fun homeEntranceFraction(clock: State<Float>?, delayMs: Float, duration
     return settle.transform(((time - delayMs) / durationMs).coerceIn(0f, 1f))
 }
 
+internal fun Modifier.sectionHeaderEntrance(clock: State<Float>?, row: Int): Modifier {
+    if (clock == null) return this
+    val delayMs = 110f + row.coerceAtMost(3) * 75f
+    return graphicsLayer {
+        val t = homeEntranceFraction(clock, delayMs, 400f)
+        alpha = t
+        translationY = 16.dp.toPx() * (1f - t)
+    }
+}
+
 internal fun Modifier.posterEntrance(clock: State<Float>?, row: Int, column: Int): Modifier {
     if (clock == null) return this
-    val delayMs = 70f + row.coerceAtMost(3) * 26f + column.coerceAtMost(6) * 32f
+    val delayMs = 130f + row.coerceAtMost(3) * 75f + column.coerceAtMost(6) * 48f
     return graphicsLayer {
-        val t = homeEntranceFraction(clock, delayMs, 390f)
+        val t = homeEntranceFraction(clock, delayMs, 460f)
         val remaining = 1f - t
         alpha = t
-        scaleX = 1f - .24f * remaining
+        scaleX = 1f - 0.16f * remaining
         scaleY = scaleX
-        translationX = 22.dp.toPx() * remaining
-        translationY = 14.dp.toPx() * remaining
+        translationX = 28.dp.toPx() * remaining
+        translationY = 26.dp.toPx() * remaining
     }
 }

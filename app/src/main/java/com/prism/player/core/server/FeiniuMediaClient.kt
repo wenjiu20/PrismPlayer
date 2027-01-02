@@ -2,6 +2,7 @@ package com.prism.player.core.server
 
 import android.os.SystemClock
 import com.prism.player.core.player.MediaSource
+import com.prism.player.core.player.PlaybackStartup
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
@@ -380,10 +381,11 @@ class FeiniuMediaClient(
         out
     }
 
-    suspend fun resolvePlaySource(server: MediaServerConfig, item: MediaItem): MediaSource = withContext(Dispatchers.IO) {
+    suspend fun resolvePlaySource(server: MediaServerConfig, item: MediaItem, startup: PlaybackStartup? = null): MediaSource = withContext(Dispatchers.IO) {
         val base = server.effectiveBaseUrl()
         val infoBody = JSONObject().apply { put("item_guid", item.id) }.toString()
-        val infoResp = executeApi(server, "/play/info", "POST", bodyJson = infoBody)
+        fun fetchInfo() = executeApi(server, "/play/info", "POST", bodyJson = infoBody)
+        val infoResp = (if (startup == null) fetchInfo() else startup.playbackInfo { fetchInfo() })
             ?.takeIf { it.optInt("code", -1) == 0 }
             ?.optJSONObject("data")
 

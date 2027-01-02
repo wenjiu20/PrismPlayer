@@ -983,8 +983,6 @@ internal class PlaybackFlight(
     val progress = Animatable(0f)   // 0f = source anchor, 1f = full-screen cinema black
     val veilAlpha = Animatable(1f)  // smooth fade into PlayerScreen & takeover on exit
     var phase by mutableStateOf(PlaybackTransitionPhase.EXPANDING)
-    var resolveMs = 0L
-    var openedAtNs: Long? = null
     var playerMounted by mutableStateOf(false)
     var hideUnderlying by mutableStateOf(false)
     var exitRequested by mutableStateOf(false)
