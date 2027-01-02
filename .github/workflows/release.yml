@@ -115,7 +115,8 @@ jobs:
           PRISM_KEY_PASSWORD: ${{ secrets.PRISM_KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          sh gradlew testDebugUnitTest lintDebug assembleRelease --no-daemon --max-workers=2
+          sh gradlew testDebugUnitTest lintDebug --no-daemon --max-workers=2 --stacktrace -Dorg.gradle.jvmargs="-Xmx4096m -Dfile.encoding=UTF-8"
+          sh gradlew assembleRelease --no-daemon --max-workers=2 --stacktrace -Dorg.gradle.jvmargs="-Xmx4096m -Dfile.encoding=UTF-8"
 
       - name: Verify signature and prepare release assets
         id: assets
