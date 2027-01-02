@@ -104,7 +104,9 @@ import com.prism.player.core.player.formatDuration
 import com.prism.player.core.server.ContinueWatchingLogic
 import com.prism.player.core.server.MediaItem
 import com.prism.player.core.settings.DailyWatchStat
-import com.kyant.backdrop.backdrops.layerBackdrop
+import com.prism.player.ui.components.CardPlacement
+import com.prism.player.ui.components.glassSource
+import com.prism.player.ui.components.rememberCardImageRequest
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import com.prism.player.ui.components.DetailTransitionStyle
 import com.prism.player.ui.components.PlaybackSourceAnchor
@@ -687,7 +689,7 @@ fun ContinueWatchingScreen(
 
     Box(modifier = modifier.fillMaxSize()) {
         // 独立背景采样层（绝不包裹 LazyColumn）
-        Box(modifier = Modifier.fillMaxSize().layerBackdrop(watchBgBackdrop)) {
+        Box(modifier = Modifier.fillMaxSize().glassSource(watchBgBackdrop)) {
             AmbientDiffusionBackground(palette = ambientPalette, isDark = isDark)
             Box(Modifier.fillMaxSize().background(Brush.verticalGradient(
                 listOf(bg.copy(alpha = .18f), bg.copy(alpha = .52f), bg.copy(alpha = .84f)))))
@@ -2839,7 +2841,7 @@ fun ContinueWatchingScreen(
         if (watchItems.isNotEmpty()) {
             items(watchItems) { item ->
                 val favUrl = item.backdropUrl.ifBlank { item.primaryUrl }
-                var favThumbBounds by remember(item.id) { mutableStateOf<Rect?>(null) }
+                val favPlacement = remember(item.id) { CardPlacement() }
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -2847,7 +2849,7 @@ fun ContinueWatchingScreen(
                         .background(cardSurface)
                         .border(0.55.dp, cardRimBrush, RoundedCornerShape(16.dp))
                         .clickable {
-                            val origin = favThumbBounds?.let {
+                            val origin = favPlacement.bounds()?.let {
                                 PosterOriginBounds.fromRect(it, cornerRadiusDp = 10f, imageUrl = favUrl, scopeKey = "fav_${item.id}", transitionStyle = DetailTransitionStyle.IN_PLACE_EXPAND)
                             }
                             onOpenFavorite(item, origin)
@@ -2859,12 +2861,12 @@ fun ContinueWatchingScreen(
                         modifier = Modifier
                             .width(124.dp)
                             .height(72.dp)
-                            .onGloballyPositioned { if (it.isAttached) favThumbBounds = it.boundsInWindow() }
+                            .then(favPlacement.modifier)
                             .clip(RoundedCornerShape(10.dp))
                             .background(Color.Black.copy(alpha = 0.25f))
                     ) {
                         AsyncImage(
-                            model = ImageCacheHelper.buildCachedImageRequest(
+                            model = rememberCardImageRequest(
                                 context = context,
                                 url = favUrl,
                                 itemId = item.id,
@@ -3402,7 +3404,7 @@ private fun CompactContinueWatchingRow(
         "${pct.toInt()}%"
     } else ""
 
-    var thumbBounds by remember(item.id) { mutableStateOf<Rect?>(null) }
+    val thumbPlacement = remember(item.id) { CardPlacement() }
     val thumbBg = if (isDark) Color(0xFF151C2C) else Color(0xFFE2E8F0)
 
     Row(
@@ -3411,7 +3413,7 @@ private fun CompactContinueWatchingRow(
             .fluidGlassPress(pressedScale = 0.985f, squash = 0.015f)
             .clip(RoundedCornerShape(12.dp))
             .clickable {
-                val anchor = thumbBounds?.let {
+                val anchor = thumbPlacement.bounds()?.let {
                     PlaybackSourceAnchor(
                         bounds = it,
                         isCard = true,
@@ -3436,13 +3438,13 @@ private fun CompactContinueWatchingRow(
             modifier = Modifier
                 .width(136.dp)
                 .height(76.dp)
-                .onGloballyPositioned { if (it.isAttached) thumbBounds = it.boundsInWindow() }
+                .then(thumbPlacement.modifier)
                 .clip(RoundedCornerShape(10.dp))
                 .background(thumbBg)
         ) {
             if (thumbUrl.isNotBlank()) {
                 AsyncImage(
-                    model = ImageCacheHelper.buildCachedImageRequest(
+                    model = rememberCardImageRequest(
                         context,
                         thumbUrl,
                         item.id,

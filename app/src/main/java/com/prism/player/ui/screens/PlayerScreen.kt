@@ -3847,7 +3847,7 @@ fun PlayerScreen(
                         Icon(Icons.Rounded.Close, "关闭选集", tint = Color.White, modifier = Modifier.size(16.dp))
                     }
                 }
-                val isWideEpStrip = settings.tabletMode && LocalConfiguration.current.screenWidthDp >= 600
+                val isWideEpStrip = com.prism.player.ui.theme.rememberPrismAdaptiveInfo().isTabletActive
                 val cardWidth = if (isWideEpStrip) 208.dp else 160.dp
                 LazyRow(
                     state = epRowState,

@@ -296,7 +296,8 @@ fun MediaDetailScreen(
     val secondaryBtnTint: Color = Color.White.copy(alpha = if (isDark) 0.14f else 0.52f)
     val secondaryBtnIconTint = if (isDark) Color.White else Color(0xFF0F172A)
 
-    var synopsisExpanded by remember(item.id) { mutableStateOf(false) }
+    val showEpisodeSynopsis = isSeries && settings.showEpisodeSynopsis
+    var synopsisExpanded by remember(item.id, showEpisodeSynopsis) { mutableStateOf(false) }
     var selectedSeasonIdx by remember(item.id) { mutableIntStateOf(0) }
     var appliedInitialSeason by remember(item.id, initialSeasonNumber) { mutableStateOf(false) }
     var appliedInitialEpisode by remember(item.id, initialEpisodeId) { mutableStateOf(false) }
@@ -477,6 +478,10 @@ fun MediaDetailScreen(
     val activeStreams = selectedVersion?.streamDetails?.ifEmpty { selectedEpisode?.streamDetails.orEmpty() }?.ifEmpty { item.streamDetails }
         ?: selectedEpisode?.streamDetails?.ifEmpty { item.streamDetails }
         ?: item.streamDetails
+    val episodeSynopsis = if (showEpisodeSynopsis) {
+        selectedEpisode?.overview?.takeIf { it.isNotBlank() } ?: selectedVersion?.item?.overview.orEmpty()
+    } else null
+    val synopsis = episodeSynopsis ?: item.overview
     val activeFilePath = selectedVersion?.filePath ?: selectedEpisode?.filePath ?: item.filePath
     val activeBitrateMbps = selectedVersion?.bitrateMbps ?: selectedEpisode?.bitrateMbps ?: item.bitrateMbps
 
@@ -1398,21 +1403,30 @@ fun MediaDetailScreen(
                                         }
                                     }
 
-                                    if (item.overview.isNotBlank()) {
-                                        Text(
-                                            text = item.overview,
-                                            color = textPrimary.copy(alpha = 0.80f),
-                                            fontSize = 13.sp,
-                                            lineHeight = 20.sp,
-                                            maxLines = if (synopsisExpanded) 24 else 3,
-                                            overflow = TextOverflow.Ellipsis,
+                                    if (showEpisodeSynopsis || synopsis.isNotBlank()) {
+                                        AnimatedContent(
+                                            targetState = synopsis.ifBlank { "暂无本集简介" },
+                                            transitionSpec = {
+                                                fadeIn(tween(180, easing = detailEaseOutCubic)) togetherWith fadeOut(tween(120))
+                                            },
                                             modifier = Modifier
                                                 .widthIn(max = 760.dp)
                                                 .fillMaxWidth()
-                                                .animateContentSize()
-                                                .clickable { synopsisExpanded = !synopsisExpanded }
-                                                .padding(top = 2.dp)
-                                        )
+                                                .animateContentSize(animationSpec = tween(220, easing = detailEaseOutCubic))
+                                                .clickable(enabled = synopsis.isNotBlank()) { synopsisExpanded = !synopsisExpanded }
+                                                .padding(top = 2.dp),
+                                            label = "detailSynopsis"
+                                        ) { displaySynopsis ->
+                                            Text(
+                                                text = displaySynopsis,
+                                                color = textPrimary.copy(alpha = 0.80f),
+                                                fontSize = 13.sp,
+                                                lineHeight = 20.sp,
+                                                maxLines = if (synopsisExpanded) 24 else 3,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.fillMaxWidth()
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -1786,28 +1800,37 @@ fun MediaDetailScreen(
                             }
                         }
 
-                        if (item.overview.isNotBlank()) {
+                        if (showEpisodeSynopsis || synopsis.isNotBlank()) {
                             val overviewAdaptive = com.prism.player.ui.theme.rememberPrismAdaptiveInfo()
                             Box(
                                 modifier = Modifier.fillMaxWidth(),
                                 contentAlignment = Alignment.Center
                             ) {
-                                Text(
-                                    text = item.overview,
-                                    color = textPrimary.copy(alpha = 0.80f),
-                                    fontSize = 13.sp,
-                                    lineHeight = 20.sp,
-                                    maxLines = if (synopsisExpanded) 24 else 3,
-                                    overflow = TextOverflow.Ellipsis,
+                                AnimatedContent(
+                                    targetState = synopsis.ifBlank { "暂无本集简介" },
+                                    transitionSpec = {
+                                        fadeIn(tween(180, easing = detailEaseOutCubic)) togetherWith fadeOut(tween(120))
+                                    },
                                     modifier = (if (overviewAdaptive.isTabletActive) {
                                         Modifier.widthIn(max = 760.dp).fillMaxWidth()
                                     } else {
                                         Modifier.fillMaxWidth()
                                     })
-                                        .animateContentSize()
-                                        .clickable { synopsisExpanded = !synopsisExpanded }
-                                        .padding(horizontal = 22.dp, vertical = 10.dp)
-                                )
+                                        .animateContentSize(animationSpec = tween(220, easing = detailEaseOutCubic))
+                                        .clickable(enabled = synopsis.isNotBlank()) { synopsisExpanded = !synopsisExpanded }
+                                        .padding(horizontal = 22.dp, vertical = 10.dp),
+                                    label = "detailSynopsis"
+                                ) { displaySynopsis ->
+                                    Text(
+                                        text = displaySynopsis,
+                                        color = textPrimary.copy(alpha = 0.80f),
+                                        fontSize = 13.sp,
+                                        lineHeight = 20.sp,
+                                        maxLines = if (synopsisExpanded) 24 else 3,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                }
                             }
                         }
                         }
@@ -1841,7 +1864,7 @@ fun MediaDetailScreen(
                                 }
                             }
                         } else if (seasons.isNotEmpty() || episodes.isNotEmpty()) {
-                            val curSeasonName = seasons.getOrNull(selectedSeasonIdx)?.name ?: "第 1 季"
+                            val curSeasonName = seasons.seasonLabel(selectedSeasonIdx, selectedEpisode?.seasonNumber ?: initialSeasonNumber)
                             Column(modifier = Modifier.fillMaxWidth().padding(top = 12.dp)) {
                                 Row(
                                     modifier = Modifier
@@ -1908,7 +1931,7 @@ fun MediaDetailScreen(
                                                     horizontalArrangement = Arrangement.SpaceBetween
                                                 ) {
                                                     Text(
-                                                        text = s.name,
+                                                        text = seasons.seasonLabel(idx),
                                                         color = textPrimary,
                                                         fontSize = 13.sp,
                                                         fontWeight = if (idx == selectedSeasonIdx) FontWeight.SemiBold else FontWeight.Normal
@@ -2045,6 +2068,7 @@ fun MediaDetailScreen(
                                             isSelected = isEpSelected,
                                             textPrimary = textPrimary,
                                             textSecondary = textSecondary,
+                                            showSynopsis = !showEpisodeSynopsis,
                                             onClick = { bounds ->
                                                 if (isEpSelected) {
                                                     val epImageUrl = when {
@@ -2075,6 +2099,7 @@ fun MediaDetailScreen(
                                                     if (selectedVersion != null) onPlayVersion(selectedVersion, anchor) else onPlayItem(ep, anchor)
                                                 } else {
                                                     selectedEpisode = ep
+                                                    if (showEpisodeSynopsis) synopsisExpanded = false
                                                     scope.launch {
                                                         episodesRowState.animateScrollToItem(idx)
                                                     }
@@ -3569,6 +3594,7 @@ private fun SlimEpisodeCard(
     isSelected: Boolean,
     textPrimary: Color,
     textSecondary: Color,
+    showSynopsis: Boolean = true,
     onClick: (Rect?) -> Unit
 ) {
     var cardBounds by remember { mutableStateOf<Rect?>(null) }
@@ -3601,7 +3627,7 @@ private fun SlimEpisodeCard(
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
         )
-        if (episode.overview.isNotBlank()) {
+        if (showSynopsis && episode.overview.isNotBlank()) {
             Spacer(modifier = Modifier.height(2.dp))
             Text(
                 text = episode.overview,

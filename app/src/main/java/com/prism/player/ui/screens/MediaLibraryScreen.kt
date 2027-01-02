@@ -80,7 +80,9 @@ import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.unit.IntOffset
-import com.kyant.backdrop.backdrops.layerBackdrop
+import com.prism.player.ui.components.CardPlacement
+import com.prism.player.ui.components.glassSource
+import com.prism.player.ui.components.rememberCardImageRequest
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import com.prism.player.ui.components.LiquidGlassAnchoredMenuPopup
 import com.prism.player.ui.components.LiquidGlassCapsuleButton
@@ -146,9 +148,6 @@ import com.prism.player.ui.components.GlassMaterialTier
 import com.prism.player.ui.components.PlaybackSourceAnchor
 import com.prism.player.ui.components.LiquidGlassSurface
 import com.prism.player.ui.components.PosterOriginBounds
-import com.prism.player.ui.components.CardPlacement
-import com.prism.player.ui.components.glassSource
-import com.prism.player.ui.components.rememberCardImageRequest
 import com.prism.player.ui.components.repaintBoundary
 import com.prism.player.ui.theme.AmbientDiffusionBackground
 import com.prism.player.ui.theme.AmbientPalette
@@ -173,6 +172,7 @@ fun MediaLibraryScreen(
     isHomePullRefreshing: Boolean = false,
     /** 首页轮播 Hero 转场时由专用飞行层接管海报绘制；此处跳过首页原海报，避免同一张图叠两层造成跳闪。 */
     heroPosterVisible: Boolean = true,
+    homeActive: Boolean = true,
     heroLastRefreshElapsedMs: Long = 0L,
     onAutoRefreshHeroBatch: () -> Unit = {},
     onSelectServer: (String) -> Unit,
@@ -212,6 +212,7 @@ fun MediaLibraryScreen(
     val serverLayout = remember(activeServer?.id, settings.serverHomeLayouts) {
         activeServer?.id?.let { settings.serverHomeLayouts[it] } ?: ServerHomeLayoutPrefs()
     }
+    val localItems = remember(recentItems) { recentItems.filter { it.source.serverId == null } }
     val effectiveShowHero = settings.showHomeHero && serverLayout.showCarousel
     val effectiveShowContinue = "continue_watching" !in serverLayout.hiddenModuleKeys
     val shelfByModuleKey = remember(libraryShelves) {
@@ -236,6 +237,11 @@ fun MediaLibraryScreen(
     val screenWidthDp = configuration.screenWidthDp
     val screenHeightDp = configuration.screenHeightDp
     val isTabletLandscape = homeAdaptive.isTabletActive && homeAdaptive.isLandscape
+    val shelfWidth = if (homeAdaptive.isTabletActive) {
+        ((screenWidthDp - 26).dp / homeAdaptive.posterColumns() - 10.dp).coerceIn(128.dp, 160.dp)
+    } else 114.dp
+    val resumeWidth = if (homeAdaptive.isTabletActive) (shelfWidth * 1.85f) else 226.dp
+    val libraryWidth = if (homeAdaptive.isTabletActive) (shelfWidth * 1.5f) else 166.dp
     val isWideHero = isTabletLandscape || settings.heroStyle == com.prism.player.core.settings.HeroStyle.BACKDROP_WIDE
     val rawHeroHeight = if (isTabletLandscape) {
         (screenHeightDp * 0.60f).dp.coerceIn(340.dp, 460.dp)
@@ -281,19 +287,23 @@ fun MediaLibraryScreen(
     }
     val displayedHeroIdx = actualPageIndex(pagerState.currentPage)
     val activeHeroItem = serverHeroItems.getOrNull(displayedHeroIdx)
+    val listState = rememberLazyListState()
+    val heroDragged by pagerState.interactionSource.collectIsDraggedAsState()
+    val heroAtTop by remember(listState) { derivedStateOf { listState.firstVisibleItemIndex == 0 } }
+    val heroAutoVisible = homeActive && heroPosterVisible && effectiveShowHero && heroAtTop && !showPageEditor
 
     // 批量预取首页轮播海报多源评分，优先当前展示页，消除切页/首屏慢闪烁
     LaunchedEffect(
         heroIdsKey,
         pagerState.settledPage,
         activeServer?.id,
-        effectiveShowHero,
+        heroAutoVisible,
         settings.showRatingsBar,
         settings.showDoubanRating,
         settings.tmdbApiKey,
         settings.mdbListApiKey
     ) {
-        if (!effectiveShowHero || !settings.showRatingsBar || serverHeroItems.isEmpty()) return@LaunchedEffect
+        if (!heroAutoVisible || !settings.showRatingsBar || serverHeroItems.isEmpty()) return@LaunchedEffect
         if (!settings.showDoubanRating && settings.tmdbApiKey.isBlank() && settings.mdbListApiKey.isBlank()) return@LaunchedEffect
         val start = displayedHeroIdx.coerceIn(0, serverHeroItems.lastIndex)
         val ordered = (serverHeroItems.drop(start) + serverHeroItems.take(start)).take(3).map { cand ->
@@ -407,10 +417,7 @@ fun MediaLibraryScreen(
     val heroTextSecondary = if (isDark) Color.White.copy(alpha = 0.80f) else Color(0xFF334155)
     val heroTextOverview = if (isDark) Color.White.copy(alpha = 0.70f) else Color(0xFF475569)
 
-    val listState = rememberLazyListState()
     // 首页海报图内置自动轮播（7 秒间隔；手指拖拽、页面滚动离开顶部或转场期间自动暂停）
-    val heroDragged by pagerState.interactionSource.collectIsDraggedAsState()
-    val heroAutoVisible by remember { derivedStateOf { listState.firstVisibleItemIndex == 0 } }
     LaunchedEffect(
         effectiveShowHero,
         isCircular,
@@ -437,7 +444,7 @@ fun MediaLibraryScreen(
     }
     // 首页轮播海报 10 分钟静默自动换下一批（仅前台可见且未交互时触发，参考开源媒体客户端生命周期感知刷新）
     val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
-    val latestHeroPosterVisible by androidx.compose.runtime.rememberUpdatedState(heroPosterVisible)
+    val latestHeroPosterVisible by androidx.compose.runtime.rememberUpdatedState(heroAutoVisible)
     val latestHeroDragged by androidx.compose.runtime.rememberUpdatedState(heroDragged)
     val latestAutoRefreshHeroBatch by androidx.compose.runtime.rememberUpdatedState(onAutoRefreshHeroBatch)
     LaunchedEffect(lifecycleOwner, effectiveShowHero, activeServer?.id, heroLastRefreshElapsedMs) {
@@ -489,7 +496,7 @@ fun MediaLibraryScreen(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .layerBackdrop(homeContentBackdrop)
+                .glassSource(homeContentBackdrop)
         ) {
             // 模块二：海报色柔光弥散背景（首页不再使用纯白背景）
             AmbientDiffusionBackground(palette = ambientPalette, isDark = isDark)
@@ -505,7 +512,7 @@ fun MediaLibraryScreen(
             // 1. 沉浸式羽化融合 Hero（支持竖版海报 / 横版背景图真区分，底部信息区轻柔叠加在海报羽化层上）
             if (effectiveShowHero) {
                 item {
-                    var heroRect by remember { mutableStateOf<Rect?>(null) }
+                    val heroPlacement = remember { CardPlacement() }
                     val curHeroItem = serverHeroItems.getOrNull(displayedHeroIdx)
                     val captions = com.prism.player.ui.components.rememberHeroCaptions(curHeroItem?.id, alignStart = isTabletLandscape)
                     val heroOverviews = remember(activeServer?.id) { androidx.compose.runtime.mutableStateMapOf<String, String>() }
@@ -536,11 +543,11 @@ fun MediaLibraryScreen(
                                 layout(child.width, child.height) { child.placeRelative(0, 0) }
                             }
                             .clipToBounds()
-                            .onGloballyPositioned { heroRect = it.boundsInWindow() }
+                            .then(heroPlacement.modifier)
                     ) {
                             HorizontalPager(
                                 state = pagerState,
-                                beyondViewportPageCount = if (currentReady && heroPosterVisible) 1 else 0,
+                                beyondViewportPageCount = if (currentReady && heroAutoVisible && pageCount > 2) 1 else 0,
                                 modifier = Modifier.fillMaxSize()
                                     .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
                                     .drawWithContent {
@@ -567,14 +574,18 @@ fun MediaLibraryScreen(
                                 val realPage = actualPageIndex(page)
                                 if (serverHeroItems.isNotEmpty()) {
                                     val item = serverHeroItems[realPage.coerceIn(0, serverHeroItems.lastIndex)]
-                                    val heroPrimaryImg = com.prism.player.core.player.PosterQualityLogic.resolveHeroPrimaryUrl(
-                                        item.heroPrimaryUrl, item.primaryUrl
-                                    )
-                                    val heroBackdropImg = com.prism.player.core.player.PosterQualityLogic.upgradeEmbyImageUrl(
-                                        item.heroBackdropUrl.ifBlank { item.backdropUrl },
-                                        com.prism.player.core.player.PosterQualityLogic.HERO_BACKDROP_MAX_WIDTH,
-                                        92
-                                    )
+                                    val heroPrimaryImg = remember(item.heroPrimaryUrl, item.primaryUrl) {
+                                        com.prism.player.core.player.PosterQualityLogic.resolveHeroPrimaryUrl(
+                                            item.heroPrimaryUrl, item.primaryUrl
+                                        )
+                                    }
+                                    val heroBackdropImg = remember(item.heroBackdropUrl, item.backdropUrl) {
+                                        com.prism.player.core.player.PosterQualityLogic.upgradeEmbyImageUrl(
+                                            item.heroBackdropUrl.ifBlank { item.backdropUrl },
+                                            com.prism.player.core.player.PosterQualityLogic.HERO_BACKDROP_MAX_WIDTH,
+                                            92
+                                        )
+                                    }
                                     val backdropImg = heroBackdropImg.ifBlank { heroPrimaryImg }
                                     val heroImg = if (isWideHero) {
                                         heroBackdropImg.ifBlank { heroPrimaryImg }
@@ -634,7 +645,7 @@ fun MediaLibraryScreen(
                                                 indication = null
                                             ) {
                                                 if (pagerState.isScrollInProgress || page != pagerState.currentPage) return@clickable
-                                                val origin = heroRect?.let {
+                                                val origin = heroPlacement.bounds()?.let {
                                                     PosterOriginBounds.fromRect(
                                                         rect = it,
                                                         cornerRadiusDp = 0f,
@@ -1048,17 +1059,34 @@ fun MediaLibraryScreen(
                                 val coverUrl = cover.url
                                 val coverType = cover.imageType
                                 val coverTag = cover.imageTag
+                                val coverPainter = remember(item.id, coverUrl) {
+                                    mutableStateOf<androidx.compose.ui.graphics.painter.Painter?>(null)
+                                }
                                 val resumeRim = prismGlassRimBrush(
                                     isDark = isDark,
                                     isPureGlass = LocalVisualStyle.current == VisualStyle.PURE_GLASS,
                                     topLeftAlpha = 0.20f
                                 )
+                                fun resumeOrigin() = resumePlacement.bounds()?.let {
+                                    PosterOriginBounds.fromRect(
+                                        rect = it,
+                                        cornerRadiusDp = 14f,
+                                        imageUrl = coverUrl,
+                                        heroPainter = coverPainter.value,
+                                        scopeKey = "resume_${item.id}",
+                                        transitionStyle = com.prism.player.ui.components.DetailTransitionStyle.POSTER_CARD
+                                    )
+                                }
                                 Column(
-                                    Modifier.animateItem().width(226.dp)
+                                    Modifier.animateItem().width(resumeWidth)
                                         .combinedClickable(
                                             interactionSource = interactionSource,
                                             indication = null,
-                                            onClick = {
+                                            onClick = tap@{
+                                                if (!settings.playHomeContinueOnTap) {
+                                                    onOpenDetail(item, resumeOrigin())
+                                                    return@tap
+                                                }
                                                 val anchor = resumePlacement.bounds()?.let {
                                                     PlaybackSourceAnchor(
                                                         bounds = it,
@@ -1078,17 +1106,8 @@ fun MediaLibraryScreen(
                                             },
                                             onLongClick = {
                                                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                val origin = resumePlacement.bounds()?.let {
-                                                    PosterOriginBounds.fromRect(
-                                                        rect = it,
-                                                        cornerRadiusDp = 14f,
-                                                        imageUrl = coverUrl,
-                                                        scopeKey = "resume_${item.id}",
-                                                        transitionStyle = com.prism.player.ui.components.DetailTransitionStyle.IN_PLACE_EXPAND
-                                                    )
-                                                }
                                                 quickMenuItem = item
-                                                quickMenuOrigin = origin
+                                                quickMenuOrigin = resumeOrigin()
                                                 quickMenuAnchorRect = resumePlacement.bounds()
                                                 showPosterQuickMenu = true
                                             }
@@ -1121,7 +1140,7 @@ fun MediaLibraryScreen(
                                                 .border(0.55.dp, resumeRim, RoundedCornerShape(14.dp))
                                         ) {
                                             AsyncImage(
-                                                model = ImageCacheHelper.buildCachedImageRequest(
+                                                model = rememberCardImageRequest(
                                                     context = context,
                                                     url = coverUrl,
                                                     itemId = item.id,
@@ -1132,6 +1151,7 @@ fun MediaLibraryScreen(
                                                 contentDescription = item.name,
                                                 contentScale = ContentScale.Crop,
                                                 filterQuality = androidx.compose.ui.graphics.FilterQuality.Medium,
+                                                onSuccess = { coverPainter.value = it.painter },
                                                 onError = {
                                                     if (coverIdx < coverCandidates.lastIndex) coverIdx++
                                                 },
@@ -1189,12 +1209,12 @@ fun MediaLibraryScreen(
                             contentPadding = PaddingValues(horizontal = 18.dp),
                             horizontalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
-                            items(recentItems.filter { it.source.serverId == null }) { item ->
+                            items(localItems, key = { it.source.uri }) { item ->
                                 val progress = if (item.durationMs > 0L) (item.lastPositionMs.toFloat() / item.durationMs.toFloat()).coerceIn(0f, 1f) else 0f
                                 Box(
                                     modifier = Modifier
-                                        .width(226.dp)
-                                        .height(124.dp)
+                                        .width(resumeWidth)
+                                        .aspectRatio(16f / 9f)
                                         .clip(RoundedCornerShape(16.dp))
                                         .background(Brush.linearGradient(listOf(Color(0xFF1D2C4D), Color(0xFF0C111E))))
                                         .clickable { onResumeLocalItem(item) }
@@ -1247,7 +1267,7 @@ fun MediaLibraryScreen(
                                 }
                                 Column(
                                     modifier = Modifier
-                                        .width(166.dp)
+                                        .width(libraryWidth)
                                         .clickable { onOpenBrowseView(view) },
                                     verticalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
@@ -1261,7 +1281,7 @@ fun MediaLibraryScreen(
                                     ) {
                                         if (coverUrl.isNotBlank()) {
                                             AsyncImage(
-                                                model = ImageCacheHelper.buildCachedImageRequest(
+                                                model = rememberCardImageRequest(
                                                     context = context,
                                                     url = coverUrl,
                                                     itemId = view.id,
@@ -1318,7 +1338,7 @@ fun MediaLibraryScreen(
                     moduleKey.startsWith("shelf_") -> {
                         val shelf = shelfByModuleKey[moduleKey]
                         if (shelf != null && shelf.items.isNotEmpty() && settings.showHomeCategoryShelves && moduleKey !in serverLayout.hiddenModuleKeys) {
-                            item(key = "home_shelf_${shelf.view.id}") {
+                            item(key = "home_shelf_${shelf.view.id}", contentType = "shelf") {
                                 Column(modifier = Modifier.padding(top = 24.dp)) {
                                     SectionHeaderRow(
                                         title = shelf.view.name,
@@ -1335,6 +1355,7 @@ fun MediaLibraryScreen(
                                         items(shelf.items, key = { it.id }) { item ->
                                             PosterShelfCard(
                                                 item = item,
+                                                cardWidth = shelfWidth,
                                                 surface = cardSurface,
                                                 textPrimary = textPrimary,
                                                 textSecondary = textSecondary,
@@ -1795,6 +1816,7 @@ private fun SectionHeaderRow(
 @Composable
 private fun PosterShelfCard(
     item: MediaItem,
+    cardWidth: androidx.compose.ui.unit.Dp,
     surface: Color,
     textPrimary: Color,
     textSecondary: Color,
@@ -1809,8 +1831,7 @@ private fun PosterShelfCard(
     val interactionSource = remember { MutableInteractionSource() }
     Column(
         modifier = Modifier
-            .width(114.dp)
-            .repaintBoundary()
+            .width(cardWidth)
             // 真果冻按压：海报卡片按下时横向略鼓、纵向压扁（统一 5%：横向 -2.5%、纵向 -5.0%），松手带过冲回弹
             .fluidGlassPress(
                 interactionSource = interactionSource,
@@ -2160,7 +2181,7 @@ private fun HomePageEditorDialog(
         properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false)
     ) {
         Box(modifier = Modifier.fillMaxSize()) {
-            Box(modifier = Modifier.fillMaxSize().layerBackdrop(editorBackdrop)) {
+            Box(modifier = Modifier.fillMaxSize().glassSource(editorBackdrop)) {
                 AmbientDiffusionBackground(palette = ambientPalette, isDark = isDark)
             }
             androidx.compose.runtime.CompositionLocalProvider(

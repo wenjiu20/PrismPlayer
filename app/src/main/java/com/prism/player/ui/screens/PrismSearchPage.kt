@@ -23,8 +23,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -68,7 +70,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
-import com.kyant.backdrop.backdrops.layerBackdrop
+import com.prism.player.ui.components.CardPlacement
+import com.prism.player.ui.components.glassSource
+import com.prism.player.ui.components.rememberCardImageRequest
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import com.prism.player.core.cache.ImageCacheHelper
 import com.prism.player.core.server.MediaItem
@@ -123,7 +127,9 @@ internal fun PrismSearchPage(
     val client = remember { MediaServerClient() }
     val focus = LocalFocusManager.current
     var retry by remember { mutableStateOf(0) }
-    val targets = servers.filter { current == null || it.id == current.serverId }
+    val adaptive = com.prism.player.ui.theme.rememberPrismAdaptiveInfo()
+    val serverNames = remember(servers) { servers.associate { it.id to it.displayName } }
+    val targets = remember(servers, current) { servers.filter { current == null || it.id == current.serverId } }
     var failures by remember(query, actors, current, servers, retry) { mutableStateOf(0) }
     val list = remember(query, actors, current, servers, retry) { mutableStateListOf<MediaItem>() }
     var busy by remember(query, actors, current, servers, retry) { mutableStateOf(query.isNotBlank()) }
@@ -191,7 +197,7 @@ internal fun PrismSearchPage(
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
-        Box(modifier = Modifier.fillMaxSize().layerBackdrop(bgBackdrop)) {
+        Box(modifier = Modifier.fillMaxSize().glassSource(bgBackdrop)) {
             AmbientDiffusionBackground(
                 palette = LocalGlobalAmbientPalette.current ?: if (isDark) AmbientPalette.DefaultDark else AmbientPalette.DefaultLight,
                 isDark = isDark
@@ -363,13 +369,15 @@ internal fun PrismSearchPage(
                     addServer()
                 }
                 term.isEmpty() && current == null -> {
-                    LazyColumn(
+                    LazyVerticalGrid(
+                        columns = GridCells.Fixed(adaptive.posterColumns()),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
                         modifier = Modifier.fillMaxSize(),
                         contentPadding = PaddingValues(top = 2.dp, bottom = 28.dp),
                         verticalArrangement = Arrangement.spacedBy(16.dp)
                     ) {
                         if (history.isNotEmpty()) {
-                            item(key = "history_section") {
+                            item(key = "history_section", span = { GridItemSpan(maxLineSpan) }) {
                                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
@@ -442,7 +450,7 @@ internal fun PrismSearchPage(
                         }
 
                         if (recommended.isNotEmpty()) {
-                            item(key = "rec_header") {
+                            item(key = "rec_header", span = { GridItemSpan(maxLineSpan) }) {
                                 Text(
                                     text = "片库推荐",
                                     color = textPrimary,
@@ -450,105 +458,97 @@ internal fun PrismSearchPage(
                                     fontWeight = FontWeight.Bold
                                 )
                             }
-                            val rows = recommended.chunked(3)
-                            items(rows.size, key = { "rec_row_$it" }) { rowIdx ->
-                                val rowItems = rows[rowIdx]
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                                ) {
-                                    rowItems.forEach { item ->
-                                        var cardBounds by remember(item.id) { mutableStateOf<Rect?>(null) }
-                                        val interaction = remember { MutableInteractionSource() }
-                                        Column(
-                                            modifier = Modifier
-                                                .weight(1f)
-                                                .fluidGlassPress(interaction, pressedScale = 0.97f, squash = 0.02f)
-                                                .clickable(interactionSource = interaction, indication = null) {
-                                                    focus.clearFocus()
-                                                    open(
-                                                        item,
-                                                        cardBounds?.let {
-                                                            PosterOriginBounds.fromRect(
-                                                                it, 12f, item.primaryUrl, "search_rec_${item.serverId}_${item.id}"
-                                                            )
-                                                        }
+                            items(
+                                recommended,
+                                key = { "rec_${it.serverId}:${it.id}" },
+                                contentType = { "poster" }
+                            ) { item ->
+                                val cardPlacement = remember(item.id) { CardPlacement() }
+                                val interaction = remember { MutableInteractionSource() }
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .fluidGlassPress(interaction, pressedScale = 0.97f, squash = 0.02f)
+                                        .clickable(interactionSource = interaction, indication = null) {
+                                            focus.clearFocus()
+                                            open(
+                                                item,
+                                                cardPlacement.bounds()?.let {
+                                                    PosterOriginBounds.fromRect(
+                                                        it, 12f, item.primaryUrl, "search_rec_${item.serverId}_${item.id}"
                                                     )
-                                                },
-                                            verticalArrangement = Arrangement.spacedBy(4.dp)
-                                        ) {
-                                            Box(
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .aspectRatio(2f / 3f)
-                                                    .onGloballyPositioned { if (it.isAttached) cardBounds = it.boundsInWindow() }
-                                                    .clip(RoundedCornerShape(12.dp))
-                                                    .background(if (isDark) Color(0xFF151C2C) else Color(0xFFE2E8F0))
-                                            ) {
-                                                AsyncImage(
-                                                    model = ImageCacheHelper.buildCachedImageRequest(
-                                                        context, item.primaryUrl, item.id, "primary", item.primaryTag, "w600"
-                                                    ),
-                                                    contentDescription = item.name,
-                                                    contentScale = ContentScale.Crop,
-                                                    filterQuality = androidx.compose.ui.graphics.FilterQuality.Medium,
-                                                    modifier = Modifier.fillMaxSize()
-                                                )
-                                                if (showRatingBadge) {
-                                                    item.rating?.takeIf { it > 0.0 }?.let { r ->
-                                                        Row(
-                                                            modifier = Modifier
-                                                                .align(Alignment.TopStart)
-                                                                .padding(6.dp)
-                                                                .clip(CircleShape)
-                                                                .background(Color(0xFF0A0D16).copy(alpha = 0.62f))
-                                                                .border(0.5.dp, Color.White.copy(alpha = 0.18f), CircleShape)
-                                                                .padding(horizontal = 5.5.dp, vertical = 2.5.dp),
-                                                            verticalAlignment = Alignment.CenterVertically,
-                                                            horizontalArrangement = Arrangement.spacedBy(2.5.dp)
-                                                        ) {
-                                                            Icon(
-                                                                imageVector = Icons.Rounded.Star,
-                                                                contentDescription = null,
-                                                                tint = Color(0xFFFFD466),
-                                                                modifier = Modifier.size(10.dp)
-                                                            )
-                                                            Text(
-                                                                text = String.format(Locale.US, "%.1f", r),
-                                                                color = Color.White,
-                                                                fontSize = 10.sp,
-                                                                lineHeight = 11.sp,
-                                                                fontWeight = FontWeight.SemiBold
-                                                            )
-                                                        }
-                                                    }
                                                 }
-                                            }
-                                            Text(
-                                                text = item.name,
-                                                color = textPrimary,
-                                                fontSize = 12.sp,
-                                                fontWeight = FontWeight.Medium,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
                                             )
-                                            item.year?.let { y ->
-                                                Text(
-                                                    text = "$y",
-                                                    color = textSecondary,
-                                                    fontSize = 10.5.sp,
-                                                    maxLines = 1
-                                                )
+                                        },
+                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .aspectRatio(2f / 3f)
+                                            .then(cardPlacement.modifier)
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .background(if (isDark) Color(0xFF151C2C) else Color(0xFFE2E8F0))
+                                    ) {
+                                        AsyncImage(
+                                            model = rememberCardImageRequest(
+                                                context, item.primaryUrl, item.id, "primary", item.primaryTag, "w600"
+                                            ),
+                                            contentDescription = item.name,
+                                            contentScale = ContentScale.Crop,
+                                            filterQuality = androidx.compose.ui.graphics.FilterQuality.Medium,
+                                            modifier = Modifier.fillMaxSize()
+                                        )
+                                        if (showRatingBadge) {
+                                            item.rating?.takeIf { it > 0.0 }?.let { r ->
+                                                Row(
+                                                    modifier = Modifier
+                                                        .align(Alignment.TopStart)
+                                                        .padding(6.dp)
+                                                        .clip(CircleShape)
+                                                        .background(Color(0xFF0A0D16).copy(alpha = 0.62f))
+                                                        .border(0.5.dp, Color.White.copy(alpha = 0.18f), CircleShape)
+                                                        .padding(horizontal = 5.5.dp, vertical = 2.5.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(2.5.dp)
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.Star,
+                                                        contentDescription = null,
+                                                        tint = Color(0xFFFFD466),
+                                                        modifier = Modifier.size(10.dp)
+                                                    )
+                                                    Text(
+                                                        text = String.format(Locale.US, "%.1f", r),
+                                                        color = Color.White,
+                                                        fontSize = 10.sp,
+                                                        lineHeight = 11.sp,
+                                                        fontWeight = FontWeight.SemiBold
+                                                    )
+                                                }
                                             }
                                         }
                                     }
-                                    repeat(3 - rowItems.size) {
-                                        Spacer(modifier = Modifier.weight(1f))
+                                    Text(
+                                        text = item.name,
+                                        color = textPrimary,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    item.year?.let { y ->
+                                        Text(
+                                            text = "$y",
+                                            color = textSecondary,
+                                            fontSize = 10.5.sp,
+                                            maxLines = 1
+                                        )
                                     }
                                 }
                             }
                         } else {
-                            item(key = "empty_hint") {
+                            item(key = "empty_hint", span = { GridItemSpan(maxLineSpan) }) {
                                 Box(
                                     modifier = Modifier.fillMaxWidth().padding(vertical = 48.dp),
                                     contentAlignment = Alignment.Center
@@ -579,16 +579,18 @@ internal fun PrismSearchPage(
                         }
                     } else {
                         key(query, actors, current) {
-                            LazyColumn(
+                            LazyVerticalGrid(
+                                columns = if (adaptive.isTabletActive) GridCells.Adaptive(336.dp) else GridCells.Fixed(1),
+                                horizontalArrangement = Arrangement.spacedBy(16.dp),
                                 modifier = Modifier.fillMaxSize(),
                                 contentPadding = PaddingValues(top = 4.dp, bottom = 28.dp)
                             ) {
-                                if (!busy && failures > 0) item {
+                                if (!busy && failures > 0) item(span = { GridItemSpan(maxLineSpan) }) {
                                     SearchAction("${failures} 个服务器连接失败，已显示其余结果", "重新搜索") { retry++ }
                                 }
                                 items(list, key = { "${it.serverId}:${it.id}" }) { item ->
-                                    var bounds by remember { mutableStateOf<Rect?>(null) }
-                                    val serverName = servers.firstOrNull { it.id == item.serverId }?.displayName
+                                    val resultPlacement = remember { CardPlacement() }
+                                    val serverName = serverNames[item.serverId]
                                     val metaText = listOfNotNull(
                                         when (item.type) {
                                             "Movie" -> "电影"
@@ -599,76 +601,78 @@ internal fun PrismSearchPage(
                                         item.rating?.takeIf { it > 0.0 }?.let { String.format(Locale.US, "★ %.1f", it) },
                                         serverName
                                     ).joinToString(" · ")
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clip(RoundedCornerShape(14.dp))
-                                            .clickable(enabled = active) {
-                                                submit()
-                                                if (people) person = item else open(
-                                                    item,
-                                                    bounds?.let {
-                                                        PosterOriginBounds.fromRect(it, 10f, item.primaryUrl, "search_${item.serverId}_${item.id}")
-                                                    }
-                                                )
-                                            }
-                                            .padding(horizontal = 4.dp, vertical = 8.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(12.dp)
-                                    ) {
-                                        AsyncImage(
-                                            model = if (item.primaryUrl.isNotBlank()) {
-                                                ImageCacheHelper.buildCachedImageRequest(
-                                                    context, item.primaryUrl, item.id, "primary", item.primaryTag, "w600"
-                                                )
-                                            } else null,
-                                            contentDescription = item.name,
-                                            contentScale = ContentScale.Crop,
-                                            filterQuality = androidx.compose.ui.graphics.FilterQuality.Medium,
+                                    Column {
+                                        Row(
                                             modifier = Modifier
-                                                .width(if (people) 52.dp else 56.dp)
-                                                .height(if (people) 52.dp else 82.dp)
-                                                .onGloballyPositioned { if (it.isAttached) bounds = it.boundsInWindow() }
-                                                .clip(if (people) CircleShape else RoundedCornerShape(10.dp))
-                                                .background(if (isDark) Color(0xFF151C2C) else Color(0xFFE2E8F0))
-                                        )
-                                        Column(
-                                            modifier = Modifier.weight(1f),
-                                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                                                .fillMaxWidth()
+                                                .clip(RoundedCornerShape(14.dp))
+                                                .clickable(enabled = active) {
+                                                    submit()
+                                                    if (people) person = item else open(
+                                                        item,
+                                                        resultPlacement.bounds()?.let {
+                                                            PosterOriginBounds.fromRect(it, 10f, item.primaryUrl, "search_${item.serverId}_${item.id}")
+                                                        }
+                                                    )
+                                                }
+                                                .padding(horizontal = 4.dp, vertical = 8.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(12.dp)
                                         ) {
-                                            Text(
-                                                text = item.name,
-                                                color = textPrimary,
-                                                fontSize = 15.sp,
-                                                fontWeight = FontWeight.SemiBold,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
+                                            AsyncImage(
+                                                model = if (item.primaryUrl.isNotBlank()) {
+                                                    rememberCardImageRequest(
+                                                        context, item.primaryUrl, item.id, "primary", item.primaryTag, "w600"
+                                                    )
+                                                } else null,
+                                                contentDescription = item.name,
+                                                contentScale = ContentScale.Crop,
+                                                filterQuality = androidx.compose.ui.graphics.FilterQuality.Medium,
+                                                modifier = Modifier
+                                                    .width(if (people) 52.dp else 56.dp)
+                                                    .height(if (people) 52.dp else 82.dp)
+                                                    .then(resultPlacement.modifier)
+                                                    .clip(if (people) CircleShape else RoundedCornerShape(10.dp))
+                                                    .background(if (isDark) Color(0xFF151C2C) else Color(0xFFE2E8F0))
                                             )
-                                            if (metaText.isNotBlank()) {
+                                            Column(
+                                                modifier = Modifier.weight(1f),
+                                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                                            ) {
                                                 Text(
-                                                    text = metaText,
-                                                    color = textSecondary,
-                                                    fontSize = 12.sp,
+                                                    text = item.name,
+                                                    color = textPrimary,
+                                                    fontSize = 15.sp,
+                                                    fontWeight = FontWeight.SemiBold,
                                                     maxLines = 1,
                                                     overflow = TextOverflow.Ellipsis
                                                 )
-                                            }
-                                            if (!people && item.overview.isNotBlank()) {
-                                                Text(
-                                                    text = item.overview.trim(),
-                                                    color = textSecondary.copy(alpha = 0.78f),
-                                                    fontSize = 11.5.sp,
-                                                    lineHeight = 15.5.sp,
-                                                    maxLines = 2,
-                                                    overflow = TextOverflow.Ellipsis
-                                                )
+                                                if (metaText.isNotBlank()) {
+                                                    Text(
+                                                        text = metaText,
+                                                        color = textSecondary,
+                                                        fontSize = 12.sp,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                }
+                                                if (!people && item.overview.isNotBlank()) {
+                                                    Text(
+                                                        text = item.overview.trim(),
+                                                        color = textSecondary.copy(alpha = 0.78f),
+                                                        fontSize = 11.5.sp,
+                                                        lineHeight = 15.5.sp,
+                                                        maxLines = 2,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                }
                                             }
                                         }
+                                        HorizontalDivider(
+                                            color = textPrimary.copy(alpha = if (isDark) 0.06f else 0.05f),
+                                            modifier = Modifier.padding(start = if (people) 68.dp else 72.dp)
+                                        )
                                     }
-                                    HorizontalDivider(
-                                        color = textPrimary.copy(alpha = if (isDark) 0.06f else 0.05f),
-                                        modifier = Modifier.padding(start = if (people) 68.dp else 72.dp)
-                                    )
                                 }
                             }
                         }

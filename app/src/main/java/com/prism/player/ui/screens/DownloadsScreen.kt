@@ -18,8 +18,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -41,6 +43,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -97,11 +100,19 @@ fun DownloadsScreen(
     val runningCount = remember(activeTasks) {
         activeTasks.count { it.status == DownloadStatus.DOWNLOADING || it.status == DownloadStatus.QUEUED }
     }
-    val totalBytes = remember(tasks) {
-        PrismDownloadManager.totalStorageBytes()
-            .takeIf { it > 0L }
-            ?: tasks.sumOf { maxOf(it.downloadedBytes, 0L) }
+    val adaptive = com.prism.player.ui.theme.rememberPrismAdaptiveInfo()
+    // Byte counters change several times a second. Walk the directory on IO
+    // only on task/status changes and at a low rate during active transfers.
+    val storageKeys = remember(tasks) { tasks.map { it.id to it.status } }
+    val scannedBytes by produceState(0L, storageKeys) {
+        do {
+            value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                PrismDownloadManager.totalStorageBytes()
+            }
+            if (runningCount > 0) kotlinx.coroutines.delay(5_000L)
+        } while (runningCount > 0)
     }
+    val totalBytes = scannedBytes.takeIf { it > 0L } ?: tasks.sumOf { maxOf(it.downloadedBytes, 0L) }
 
     var pendingDelete by remember { mutableStateOf<DownloadTask?>(null) }
     var confirmClearCompleted by remember { mutableStateOf(false) }
@@ -172,13 +183,15 @@ fun DownloadsScreen(
                 }
             }
 
-            LazyColumn(
+            LazyVerticalGrid(
+                columns = if (adaptive.useSplitPane) GridCells.Adaptive(356.dp) else GridCells.Fixed(1),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 36.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 // Storage summary card
-                item(key = "storage_summary") {
+                item(key = "storage_summary", span = { GridItemSpan(maxLineSpan) }) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -216,7 +229,7 @@ fun DownloadsScreen(
                 }
 
                 if (tasks.isEmpty()) {
-                    item(key = "empty") {
+                    item(key = "empty", span = { GridItemSpan(maxLineSpan) }) {
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -241,7 +254,7 @@ fun DownloadsScreen(
                 }
 
                 if (activeTasks.isNotEmpty()) {
-                    item(key = "header_active") {
+                    item(key = "header_active", span = { GridItemSpan(maxLineSpan) }) {
                         Text(
                             text = "进行中与队列 (${activeTasks.size})",
                             color = textSecondary,
@@ -278,7 +291,7 @@ fun DownloadsScreen(
                 }
 
                 if (completedTasks.isNotEmpty()) {
-                    item(key = "header_done") {
+                    item(key = "header_done", span = { GridItemSpan(maxLineSpan) }) {
                         Text(
                             text = "已下载 · 离线可播 (${completedTasks.size})",
                             color = textSecondary,

@@ -45,7 +45,12 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -103,7 +108,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.prism.player.core.server.MediaServerConfig
 import com.prism.player.core.server.ServerProtocol
-import com.kyant.backdrop.backdrops.layerBackdrop
+import com.prism.player.ui.components.glassSource
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import com.prism.player.ui.components.GlassChip
 import com.prism.player.ui.components.HorizontalPushHost
@@ -244,7 +249,7 @@ fun ResourceLibraryScreen(
     Box(modifier = modifier.fillMaxSize()) {
         // 独立背景采样层（绝不包裹 LazyColumn）
         val resBg = MaterialTheme.colorScheme.background
-        Box(modifier = Modifier.fillMaxSize().layerBackdrop(resBgBackdrop)) {
+        Box(modifier = Modifier.fillMaxSize().glassSource(resBgBackdrop)) {
             AmbientDiffusionBackground(
                 palette = LocalGlobalAmbientPalette.current ?: if (isDark) AmbientPalette.DefaultDark else AmbientPalette.DefaultLight,
                 isDark = isDark
@@ -259,7 +264,12 @@ fun ResourceLibraryScreen(
         }
         val directory = remember { com.prism.player.ui.components.PushParent() }
         Box(Modifier.fillMaxSize().then(directory.modifier)) {
-        LazyColumn(
+        val adaptive = com.prism.player.ui.theme.rememberPrismAdaptiveInfo()
+        val fontScale = androidx.compose.ui.platform.LocalDensity.current.fontScale
+        val cellWidth = if (adaptive.isTabletActive) 208.dp else 156.dp
+        LazyVerticalGrid(
+            columns = GridCells.Adaptive(cellWidth * fontScale.coerceIn(1f, 1.5f)),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
             modifier = Modifier
                 .fillMaxSize()
                 .statusBarsPadding(),
@@ -267,7 +277,7 @@ fun ResourceLibraryScreen(
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
             // Header
-            item {
+            item(key = "header", span = { GridItemSpan(maxLineSpan) }) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -409,8 +419,8 @@ fun ResourceLibraryScreen(
             }
 
             // Protocol filter pills
-            item {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            item(key = "filters", span = { GridItemSpan(maxLineSpan) }) {
+                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     ServerFilter.entries.forEach { f ->
                         GlassChip(
                             text = when (f) {
@@ -428,7 +438,7 @@ fun ResourceLibraryScreen(
 
             // 2-Column Server Grid
             if (filteredServers.isEmpty()) {
-                item {
+                item(key = "empty", span = { GridItemSpan(maxLineSpan) }) {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -459,69 +469,47 @@ fun ResourceLibraryScreen(
                     }
                 }
             } else {
-                item {
-                    val adaptive = com.prism.player.ui.theme.rememberPrismAdaptiveInfo()
-                    androidx.compose.foundation.layout.BoxWithConstraints(Modifier.fillMaxWidth()) {
-                        val columns = when {
-                            adaptive.tabletModeEnabled && maxWidth >= 960.dp -> 4
-                            adaptive.tabletModeEnabled && maxWidth >= 680.dp -> 3
-                            adaptive.tabletModeEnabled && maxWidth >= 460.dp -> 2
-                            maxWidth >= 324.dp && androidx.compose.ui.platform.LocalDensity.current.fontScale <= 1.15f -> 2
-                            else -> 1
-                        }
-                        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        filteredServers.chunked(columns).forEach { row ->
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(12.dp)
-                            ) {
-                                row.forEach { s ->
-                                    val isEmby = s.protocol == ServerProtocol.EMBY
-                                    val glowColor = if (isEmby) Color(0xFF22C55E) else Color(0xFF6366F1)
-                                    val selected = s.id == activeServer?.id
-                                    val responseMs = s.lastPingMs
-                                    val statusDot = when {
-                                        responseMs in 1..250 -> PrismColors.Success
-                                        responseMs > 250 -> PrismColors.Warning
-                                        else -> Color(0xFF94A3B8)
-                                    }
-                                    val lineCount = s.allLines().size
-                                    AmbientServerCard(
-                                        backdrop = resBgBackdrop,
-                                        server = s,
-                                        title = if (s.accessToken.isBlank()) "登录失效 · ${s.displayName}" else s.displayName,
-                                        statusDotColor = statusDot,
-                                        responseMs = responseMs,
-                                        icon = if (isEmby) Icons.Rounded.SmartDisplay else Icons.Rounded.Dns,
-                                        glowColor = glowColor,
-                                        isSelected = selected,
-                                        hasMultipleLines = lineCount > 1,
-                                        onClick = { if (s.accessToken.isBlank()) serverPendingEdit = s else onSelectServer(s.id) },
-                                        onEdit = { serverPendingEdit = s },
-                                        onTestConnection = {
-                                            scope.launch {
-                                                val (_, msg) = onTestServerConnection(s)
-                                                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
-                                            }
-                                        },
-                                        onSwitchNextLine = {
-                                            onSwitchNextLine(s)
-                                            val nextIdx = ((s.activeLineIndex + 1) % s.allLines().size) + 1
-                                            Toast.makeText(context, "已切换至线路 $nextIdx", Toast.LENGTH_SHORT).show()
-                                        },
-                                        onPin = {
-                                            onPinServer(s.id)
-                                            Toast.makeText(context, "已置顶「${s.name}」", Toast.LENGTH_SHORT).show()
-                                        },
-                                        onDelete = { serverPendingDelete = s },
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                }
-                                repeat(columns - row.size) { Spacer(modifier = Modifier.weight(1f)) }
-                            }
-                            }
-                        }
+                items(filteredServers, key = { "server_${it.id}" }, contentType = { "server" }) { s ->
+                    val isEmby = s.protocol == ServerProtocol.EMBY
+                    val glowColor = if (isEmby) Color(0xFF22C55E) else Color(0xFF6366F1)
+                    val selected = s.id == activeServer?.id
+                    val responseMs = s.lastPingMs
+                    val statusDot = when {
+                        responseMs in 1..250 -> PrismColors.Success
+                        responseMs > 250 -> PrismColors.Warning
+                        else -> Color(0xFF94A3B8)
                     }
+                    val lineCount = s.allLines().size
+                    AmbientServerCard(
+                        backdrop = resBgBackdrop,
+                        server = s,
+                        title = if (s.accessToken.isBlank()) "登录失效 · ${s.displayName}" else s.displayName,
+                        statusDotColor = statusDot,
+                        responseMs = responseMs,
+                        icon = if (isEmby) Icons.Rounded.SmartDisplay else Icons.Rounded.Dns,
+                        glowColor = glowColor,
+                        isSelected = selected,
+                        hasMultipleLines = lineCount > 1,
+                        onClick = { if (s.accessToken.isBlank()) serverPendingEdit = s else onSelectServer(s.id) },
+                        onEdit = { serverPendingEdit = s },
+                        onTestConnection = {
+                            scope.launch {
+                                val (_, msg) = onTestServerConnection(s)
+                                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                            }
+                        },
+                        onSwitchNextLine = {
+                            onSwitchNextLine(s)
+                            val nextIdx = ((s.activeLineIndex + 1) % s.allLines().size) + 1
+                            Toast.makeText(context, "已切换至线路 $nextIdx", Toast.LENGTH_SHORT).show()
+                        },
+                        onPin = {
+                            onPinServer(s.id)
+                            Toast.makeText(context, "已置顶「${s.name}」", Toast.LENGTH_SHORT).show()
+                        },
+                        onDelete = { serverPendingDelete = s },
+                        modifier = Modifier.fillMaxWidth()
+                    )
                 }
             }
         }
@@ -667,7 +655,7 @@ fun ResourceLibraryScreen(
                         .clip(RoundedCornerShape(28.dp))
                         .border(0.7.dp, dlgRim, RoundedCornerShape(28.dp))
                 ) {
-                    Box(modifier = Modifier.matchParentSize().layerBackdrop(dlgBackdrop)) {
+                    Box(modifier = Modifier.matchParentSize().glassSource(dlgBackdrop)) {
                         Box(modifier = Modifier.fillMaxSize().background(dlgCardBg))
                     }
                     androidx.compose.runtime.CompositionLocalProvider(
@@ -902,7 +890,7 @@ internal fun ServerEditorSubPage(
 
     val editorBackground = rememberLayerBackdrop()
     Box(modifier = Modifier.fillMaxSize()) {
-        Box(Modifier.fillMaxSize().layerBackdrop(editorBackground)) {
+        Box(Modifier.fillMaxSize().glassSource(editorBackground)) {
             AmbientDiffusionBackground(
                 palette = LocalGlobalAmbientPalette.current ?: if (isDark) AmbientPalette.DefaultDark else AmbientPalette.DefaultLight,
                 isDark = isDark

@@ -47,6 +47,7 @@
 ## 社区参考与适配
 
 - ExoPlayer ASS 字幕 **Canvas / OpenGL** 渲染模式切换与屏幕物理像素上限控制参考适配自 [ssabv/PrismPlayer](https://github.com/ssabv/PrismPlayer)（GPL-3.0）。
+- `v0.15.125` 参考适配自 [ssabv/PrismPlayer](https://github.com/ssabv/PrismPlayer)（GPL-3.0）：根组件防重组与下载页 IO 低频采样、季号规范化标签、首页继续观看点按行为开关、详情页剧集/分集简介切换，以及平板模式三态自动检测与窗口自适应网格。
 
 ## 品牌与免责声明
 

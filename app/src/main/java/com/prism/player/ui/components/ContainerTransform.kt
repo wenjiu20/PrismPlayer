@@ -332,7 +332,7 @@ fun ContainerTransformStackItem(
     val fromSearch = origin?.scopeKey?.startsWith("search_") == true
     val isHeroOrigin = origin?.isFullBleedHero == true
     val isInPlaceOrigin = origin != null && !isHeroOrigin &&
-        (origin.transitionStyle == DetailTransitionStyle.IN_PLACE_EXPAND || origin.width > origin.height * 1.08f)
+        origin.transitionStyle == DetailTransitionStyle.IN_PLACE_EXPAND
     val latestEnterMs by rememberUpdatedState(enterDurationMs)
     val latestOnDismiss by rememberUpdatedState(onDismissFinished)
     val latestOnHeroFallbackExit by rememberUpdatedState(onHeroFallbackExit)
@@ -568,7 +568,7 @@ fun ContainerTransformStackItem(
         val o = origin
 
         val useInPlaceExpand = o != null &&
-            (o.transitionStyle == DetailTransitionStyle.IN_PLACE_EXPAND || o.width > o.height * 1.08f)
+            o.transitionStyle == DetailTransitionStyle.IN_PLACE_EXPAND
 
         val scrimAlpha = if (o != null && !useInPlaceExpand) 0.08f * p else (0.28f * p * (1f - bp * 0.60f)).coerceIn(0f, 0.30f)
         if (scrimAlpha > 0.005f) {
@@ -595,11 +595,11 @@ fun ContainerTransformStackItem(
         val elevationDp = if (p < 0.99f || bp > 0.01f) 24.dp else 0.dp
 
         if (useInPlaceExpand && o != null) {
-            // 日历/收藏/16:9 横卡等已有信息流容器：类 Hero 顺势原地展开，不弹出畸变小方框，不压扁内容。
-            val contentAlpha = if (p >= 0.99f) 1f else smoothStep((p / 0.36f).coerceIn(0f, 1f))
+            // 日历/收藏等非封面容器：单层硬件 graphicsLayer 顺势展开，无全屏离屏遮罩，避免掉帧与割裂。
+            val pivotX = ((o.left + o.width / 2f) / fullW).coerceIn(0.18f, 0.82f)
             val pivotY = ((o.top + o.height / 2f) / fullH).coerceIn(0.14f, 0.72f)
-            val scale = (lerp(0.955f, 1f, p) * backScale).coerceAtLeast(0.01f)
-            val glideY = with(density) { (26.dp.toPx() * (1f - p)) } + backTy
+            val scale = (lerp(0.92f, 1f, p) * backScale).coerceAtLeast(0.01f)
+            val glideY = with(density) { (22.dp.toPx() * (1f - p)) } + backTy
             val radiusPx = with(density) { visibleRadius.dp.toPx() }
             val outline = if (radiusPx <= 0.05f) {
                 androidx.compose.ui.graphics.RectangleShape
@@ -617,35 +617,16 @@ fun ContainerTransformStackItem(
                 modifier = Modifier
                     .fillMaxSize()
                     .graphicsLayer {
-                        transformOrigin = TransformOrigin(0.5f, pivotY)
+                        transformOrigin = TransformOrigin(pivotX, pivotY)
                         scaleX = scale
                         scaleY = scale
                         translationX = backTx
                         translationY = glideY
-                        alpha = if (p >= 0.995f) 1f else smoothStep((p / 0.22f).coerceIn(0f, 1f))
+                        alpha = if (p >= 0.995f) 1f else smoothStep((p / 0.24f).coerceIn(0f, 1f))
+                        shape = outline
+                        clip = radiusPx > 0.05f
+                        shadowElevation = 12.dp.toPx() * kotlin.math.sin(p * Math.PI).toFloat().coerceAtLeast(0f)
                     }
-                    .then(
-                        if (p < 0.995f) {
-                            Modifier
-                                .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
-                                .drawWithContent {
-                                    drawContent()
-                                    val anchorBottom = (o.top + o.height).coerceIn(size.height * 0.16f, size.height * 0.65f)
-                                    val feather = 56.dp.toPx()
-                                    val edge = lerp(anchorBottom, size.height + feather, p)
-                                    drawRect(
-                                        brush = Brush.verticalGradient(
-                                            colors = listOf(Color.Black.copy(alpha = contentAlpha), Color.Transparent),
-                                            startY = edge - feather,
-                                            endY = edge
-                                        ),
-                                        blendMode = BlendMode.DstIn
-                                    )
-                                }
-                        } else Modifier
-                    )
-                    .shadow(elevation = elevationDp, shape = outline)
-                    .clip(outline)
                     .background(bgColor)
             ) {
                 content(performClose, isSettled, {})
@@ -681,7 +662,10 @@ fun ContainerTransformStackItem(
             content(performClose, isSettled, {})
 
             // Keep the exact tapped cover. Blend near the source, not across the entire screen.
-            if (o != null && (o.heroPainter != null || o.imageUrl.isNotBlank()) && p < .52f) {
+            val isLandscapeOrigin = o != null && o.width > o.height * 1.15f
+            val coverFadeStart = if (isLandscapeOrigin) 0.06f else 0.10f
+            val coverFadeEnd = if (isLandscapeOrigin) 0.38f else 0.52f
+            if (o != null && (o.heroPainter != null || o.imageUrl.isNotBlank()) && p < coverFadeEnd) {
                 val painter = o.heroPainter ?: coil.compose.rememberAsyncImagePainter(
                     model = o.imageUrl, contentScale = ContentScale.Crop
                 )
@@ -694,7 +678,7 @@ fun ContainerTransformStackItem(
                             val cover = measurable.measure(androidx.compose.ui.unit.Constraints.fixed(w, h))
                             layout(w, h) { cover.place(0, 0) }
                         }
-                        .graphicsLayer { alpha = 1f - smoothStep((p - .10f) / .42f) }
+                        .graphicsLayer { alpha = 1f - smoothStep((p - coverFadeStart) / (coverFadeEnd - coverFadeStart)) }
                 )
             }
         }

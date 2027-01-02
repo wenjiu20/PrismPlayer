@@ -374,8 +374,7 @@ fun EpisodeListScreen(
         }
     }
 
-    val isTabletEpList = com.prism.player.ui.theme.LocalTabletModeEnabled.current && androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp >= 600
-    val epColumns = if (isTabletEpList) 2 else 1
+    val epColumns = com.prism.player.ui.theme.rememberPrismAdaptiveInfo().episodeListColumns
     val visibleGroupIndex by remember(epColumns, 
         episodeGroups,
         firstEpisodeLazyIndex,
@@ -619,7 +618,7 @@ fun EpisodeListScreen(
 
                             // 季数切换微玻璃胶囊
                             Box {
-                                val curSeasonName = seasons.getOrNull(selectedSeasonIdx)?.name ?: "第 1 季"
+                                val curSeasonName = seasons.seasonLabel(selectedSeasonIdx, episodes.firstOrNull()?.seasonNumber)
                                 val pillLabel = if (unwatchedCount in 1 until episodes.size) {
                                     "$curSeasonName · 未看 $unwatchedCount 集"
                                 } else {
@@ -801,8 +800,7 @@ fun EpisodeListScreen(
                                                 indication = null
                                             ) {
                                                 if (filteredEpisodes.isEmpty()) return@clickable
-                                                val targetLazyIndex = (firstEpisodeLazyIndex + group.startListIndex)
-                                                    .coerceIn(0, firstEpisodeLazyIndex + filteredEpisodes.lastIndex)
+                                                val targetLazyIndex = firstEpisodeLazyIndex + group.startListIndex / epColumns
                                                 val reqId = ++scrollRequestId
                                                 scrollJob?.cancel()
                                                 programmaticTargetGroup = group.groupIndex
@@ -1206,7 +1204,7 @@ fun EpisodeListScreen(
                                 horizontalArrangement = Arrangement.SpaceBetween
                             ) {
                                 Text(
-                                    text = s.name,
+                                    text = seasons.seasonLabel(idx),
                                     color = if (isSel) accentCol else menuText,
                                     fontSize = 13.5.sp,
                                     fontWeight = if (isSel) FontWeight.SemiBold else FontWeight.Medium,
@@ -1252,14 +1250,14 @@ private fun EpisodeMenuOption(
     }
 }
 
-private data class EpisodeRangeGroup(
+internal data class EpisodeRangeGroup(
     val groupIndex: Int,
     val startListIndex: Int,
     val endListIndex: Int,
     val label: String
 )
 
-private fun buildEpisodeRangeGroups(
+internal fun buildEpisodeRangeGroups(
     episodes: List<MediaItem>,
     groupSize: Int = 10
 ): List<EpisodeRangeGroup> {

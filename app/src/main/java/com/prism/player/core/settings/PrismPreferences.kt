@@ -20,6 +20,10 @@ import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONArray
 import org.json.JSONObject
 
+enum class TabletMode(val label: String) {
+    AUTO("自动"), ON("开启"), OFF("关闭")
+}
+
 enum class HeroStyle(val label: String) {
     POSTER_PORTRAIT("竖屏海报"),
     BACKDROP_WIDE("宽屏剧照")
@@ -99,7 +103,7 @@ data class PrismSettings(
     val enableLiquidGlass: Boolean = true,
     val autoCollapseDockOnScroll: Boolean = true,
     val showSearchOrb: Boolean = true,
-    val tabletMode: Boolean = false,
+    val tabletMode: TabletMode = TabletMode.AUTO,
     val enableListOverscroll: Boolean = false,
     val transitionDurationMs: Int = 380,
     // Home & Library
@@ -108,6 +112,7 @@ data class PrismSettings(
     val showRatingBadge: Boolean = true,
     val showHomeHero: Boolean = true,
     val showHomeContinueWatching: Boolean = true,
+    val playHomeContinueOnTap: Boolean = true,
     val showHomeCategoryShelves: Boolean = true,
     val showHomeCapabilities: Boolean = false,
     val hideFullServerDomain: Boolean = true,
@@ -122,6 +127,7 @@ data class PrismSettings(
     val showDoubanRating: Boolean = true,
     val showServerAggregation: Boolean = true,
     val showDetailCast: Boolean = true,
+    val showEpisodeSynopsis: Boolean = false,
     val showDetailGenres: Boolean = true,
     val showDetailArtworks: Boolean = true,
     val showDetailSimilar: Boolean = true,
@@ -271,7 +277,7 @@ class PrismPreferences(context: Context) {
             put("enableLiquidGlass", s.enableLiquidGlass)
             put("autoCollapseDockOnScroll", s.autoCollapseDockOnScroll)
             put("showSearchOrb", s.showSearchOrb)
-            put("tabletMode", s.tabletMode)
+            put("tabletMode", s.tabletMode.name)
             put("enableListOverscroll", s.enableListOverscroll)
             put("transitionDurationMs", s.transitionDurationMs)
             put("heroStyle", s.heroStyle.name)
@@ -279,6 +285,7 @@ class PrismPreferences(context: Context) {
             put("showRatingBadge", s.showRatingBadge)
             put("showHomeHero", s.showHomeHero)
             put("showHomeContinueWatching", s.showHomeContinueWatching)
+            put("playHomeContinueOnTap", s.playHomeContinueOnTap)
             put("showHomeCategoryShelves", s.showHomeCategoryShelves)
             put("showHomeCapabilities", s.showHomeCapabilities)
             put("hideFullServerDomain", s.hideFullServerDomain)
@@ -292,6 +299,7 @@ class PrismPreferences(context: Context) {
             put("showDoubanRating", s.showDoubanRating)
             put("showServerAggregation", s.showServerAggregation)
             put("showDetailCast", s.showDetailCast)
+            put("showEpisodeSynopsis", s.showEpisodeSynopsis)
             put("showDetailGenres", s.showDetailGenres)
             put("showDetailArtworks", s.showDetailArtworks)
             put("showDetailSimilar", s.showDetailSimilar)
@@ -413,7 +421,11 @@ class PrismPreferences(context: Context) {
             enableLiquidGlass = obj.optBoolean("enableLiquidGlass", cur.enableLiquidGlass),
             autoCollapseDockOnScroll = obj.optBoolean("autoCollapseDockOnScroll", cur.autoCollapseDockOnScroll),
             showSearchOrb = obj.optBoolean("showSearchOrb", cur.showSearchOrb),
-            tabletMode = obj.optBoolean("tabletMode", cur.tabletMode),
+            tabletMode = when (val mode = obj.optString("tabletMode")) {
+                "true" -> TabletMode.ON
+                "false" -> TabletMode.OFF
+                else -> enumOrDefault(mode, cur.tabletMode)
+            },
             enableListOverscroll = obj.optBoolean("enableListOverscroll", cur.enableListOverscroll),
             transitionDurationMs = obj.optInt("transitionDurationMs", cur.transitionDurationMs).coerceIn(240, 650),
             heroStyle = enumOrDefault(obj.optString("heroStyle", cur.heroStyle.name), cur.heroStyle),
@@ -421,6 +433,7 @@ class PrismPreferences(context: Context) {
             showRatingBadge = obj.optBoolean("showRatingBadge", cur.showRatingBadge),
             showHomeHero = obj.optBoolean("showHomeHero", cur.showHomeHero),
             showHomeContinueWatching = obj.optBoolean("showHomeContinueWatching", cur.showHomeContinueWatching),
+            playHomeContinueOnTap = obj.optBoolean("playHomeContinueOnTap", cur.playHomeContinueOnTap),
             showHomeCategoryShelves = obj.optBoolean("showHomeCategoryShelves", cur.showHomeCategoryShelves),
             showHomeCapabilities = obj.optBoolean("showHomeCapabilities", cur.showHomeCapabilities),
             hideFullServerDomain = obj.optBoolean("hideFullServerDomain", cur.hideFullServerDomain),
@@ -434,6 +447,7 @@ class PrismPreferences(context: Context) {
             showDoubanRating = obj.optBoolean("showDoubanRating", cur.showDoubanRating),
             showServerAggregation = obj.optBoolean("showServerAggregation", cur.showServerAggregation),
             showDetailCast = obj.optBoolean("showDetailCast", cur.showDetailCast),
+            showEpisodeSynopsis = obj.optBoolean("showEpisodeSynopsis", obj.optBoolean("tabletShowEpisodeSynopsis", cur.showEpisodeSynopsis)),
             showDetailGenres = obj.optBoolean("showDetailGenres", cur.showDetailGenres),
             showDetailArtworks = obj.optBoolean("showDetailArtworks", cur.showDetailArtworks),
             showDetailSimilar = obj.optBoolean("showDetailSimilar", cur.showDetailSimilar),
@@ -589,7 +603,11 @@ class PrismPreferences(context: Context) {
             enableLiquidGlass = prefs.getBoolean("enable_liquid_glass", true),
             autoCollapseDockOnScroll = prefs.getBoolean("auto_collapse_dock", true),
             showSearchOrb = prefs.getBoolean("show_search_orb", true),
-            tabletMode = prefs.getBoolean("tablet_mode", false),
+            // The old false default was also saved on every unrelated settings edit.
+            tabletMode = enumOrDefault(
+                prefs.getString("tablet_layout", null),
+                if (prefs.getBoolean("tablet_mode", false)) TabletMode.ON else TabletMode.AUTO
+            ),
             enableListOverscroll = prefs.getBoolean("enable_list_overscroll", false),
             transitionDurationMs = prefs.getInt("transition_duration_ms", 380).coerceIn(240, 650),
             heroStyle = enumOrDefault(prefs.getString("hero_style", null), HeroStyle.POSTER_PORTRAIT),
@@ -597,6 +615,7 @@ class PrismPreferences(context: Context) {
             showRatingBadge = prefs.getBoolean("show_rating_badge", true),
             showHomeHero = prefs.getBoolean("show_home_hero", true),
             showHomeContinueWatching = prefs.getBoolean("home_continue", true),
+            playHomeContinueOnTap = prefs.getBoolean("play_home_continue_on_tap", true),
             showHomeCategoryShelves = prefs.getBoolean("home_shelves", true),
             showHomeCapabilities = prefs.getBoolean("home_capabilities", false),
             hideFullServerDomain = prefs.getBoolean("hide_full_domain", true),
@@ -610,6 +629,7 @@ class PrismPreferences(context: Context) {
             showDoubanRating = prefs.getBoolean("show_douban", true),
             showServerAggregation = prefs.getBoolean("show_agg", true),
             showDetailCast = prefs.getBoolean("detail_cast", true),
+            showEpisodeSynopsis = prefs.getBoolean("show_episode_synopsis", false),
             showDetailGenres = prefs.getBoolean("detail_genres", true),
             showDetailArtworks = prefs.getBoolean("detail_artworks", true),
             showDetailSimilar = prefs.getBoolean("detail_similar", true),
@@ -764,7 +784,7 @@ class PrismPreferences(context: Context) {
             .putBoolean("enable_liquid_glass", s.enableLiquidGlass)
             .putBoolean("auto_collapse_dock", s.autoCollapseDockOnScroll)
             .putBoolean("show_search_orb", s.showSearchOrb)
-            .putBoolean("tablet_mode", s.tabletMode)
+            .putString("tablet_layout", s.tabletMode.name)
             .putBoolean("enable_list_overscroll", s.enableListOverscroll)
             .putInt("transition_duration_ms", s.transitionDurationMs.coerceIn(240, 650))
             .putString("hero_style", s.heroStyle.name)
@@ -772,6 +792,7 @@ class PrismPreferences(context: Context) {
             .putBoolean("show_rating_badge", s.showRatingBadge)
             .putBoolean("show_home_hero", s.showHomeHero)
             .putBoolean("home_continue", s.showHomeContinueWatching)
+            .putBoolean("play_home_continue_on_tap", s.playHomeContinueOnTap)
             .putBoolean("home_shelves", s.showHomeCategoryShelves)
             .putBoolean("home_capabilities", s.showHomeCapabilities)
             .putBoolean("hide_full_domain", s.hideFullServerDomain)
@@ -784,6 +805,7 @@ class PrismPreferences(context: Context) {
             .putBoolean("show_douban", s.showDoubanRating)
             .putBoolean("show_agg", s.showServerAggregation)
             .putBoolean("detail_cast", s.showDetailCast)
+            .putBoolean("show_episode_synopsis", s.showEpisodeSynopsis)
             .putBoolean("detail_genres", s.showDetailGenres)
             .putBoolean("detail_artworks", s.showDetailArtworks)
             .putBoolean("detail_similar", s.showDetailSimilar)

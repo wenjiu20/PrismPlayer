@@ -119,7 +119,7 @@ import com.prism.player.core.danmaku.DanmakuEngine
 import com.prism.player.core.danmaku.DanmakuSource
 import com.prism.player.core.metadata.BadgePackManager
 import com.prism.player.core.metadata.PrismSpecBadge
-import com.kyant.backdrop.backdrops.layerBackdrop
+import com.prism.player.ui.components.glassSource
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import com.prism.player.ui.components.LiquidGlassCircleButton
 import com.prism.player.ui.components.prismGlassRimBrush
@@ -171,9 +171,9 @@ enum class SettingsCategory(
     val color: Color,
     val keywords: String
 ) {
-    APPEARANCE("外观与动效", Icons.Rounded.Palette, Color(0xFF8B5CF6), "主题 浅色冰雾 深色沉浸 液态玻璃 弥散 转场 动画 速度 返回"),
+    APPEARANCE("外观与动效", Icons.Rounded.Palette, Color(0xFF8B5CF6), "主题 浅色冰雾 深色沉浸 液态玻璃 弥散 转场 动画 速度 返回 列表 滚动 回弹 拉伸 平板"),
     MEDIA_BADGES("媒体徽章", Icons.Rounded.Style, Color(0xFFA855F7), "徽章 杜比视界 HDR 4K Atmos 远程 JSON GitHub 预览"),
-    HOME_LIBRARY("首页与媒体库", Icons.Rounded.Home, Color(0xFF3B82F6), "首页 海报 列数 评分角标 Hero 继续观看 域名 豆瓣 TMDB"),
+    HOME_LIBRARY("首页与媒体库", Icons.Rounded.Home, Color(0xFF3B82F6), "首页 海报 列数 评分角标 Hero 继续观看 点按 播放 详情 剧集详情 媒体详情 简介 域名 豆瓣 TMDB"),
     PLAYBACK_CONTROLS("播放与手势", Icons.Rounded.PlayCircleOutline, Color(0xFF10B981), "快进 快退 双击 长按 手势 倍速 连播 后台 画中画 方向"),
     PLAYBACK_KERNEL("内核与解码", Icons.Rounded.Settings, Color(0xFF526581), "内核 libmpv ExoPlayer 解码 hwdec DV HDR HDR10 基础层 回退 P7 P8 杜比映射 色调映射 超分 Anime4K 补帧 插帧 降混 立体声 缓冲 定位 跳转 精确 续播 ISO HUD"),
     SUBTITLE_AUDIO("字幕与音轨", Icons.Rounded.Subtitles, Color(0xFF06B6D4), "字幕 音轨 语言 记忆 字号 ASS 字幕渲染方式 Canvas OpenGL ExoPlayer"),
@@ -291,7 +291,7 @@ fun SettingsScreen(
 
     Box(modifier = modifier.fillMaxSize()) {
         // 独立背景采样层（绝不包裹 LazyColumn / 卡片，避免自引用循环）
-        Box(modifier = Modifier.fillMaxSize().layerBackdrop(settingsBgBackdrop)) {
+        Box(modifier = Modifier.fillMaxSize().glassSource(settingsBgBackdrop)) {
             Box(Modifier.fillMaxSize().background(if (isDark) Color(0xFF111216) else Color(0xFFF3F4F8)))
         }
         val groups = listOf(
@@ -501,7 +501,8 @@ fun SettingsScreen(
             // 平板宽屏双栏设置：左侧切分类，右侧直接修改（完全复用现有设置项）
             val currentSplitCategory = activeCategory ?: SettingsCategory.APPEARANCE
             Row(modifier = Modifier.fillMaxSize()) {
-                directoryList(Modifier.width(310.dp).fillMaxSize(), true)
+                val directoryWidth = (adaptive.screenWidthDp * 0.32f).dp.coerceIn(252.dp, 360.dp)
+                directoryList(Modifier.width(directoryWidth).fillMaxSize(), true)
                 Box(
                     modifier = Modifier
                         .width(1.dp)
@@ -618,7 +619,7 @@ private fun SettingsSubPage(
 
     Box(modifier = Modifier.fillMaxSize()) {
         // 独立动态氛围背景采样层（供全页玻璃按钮、下拉菜单实时折射，绝不包裹 LazyColumn）
-        Box(modifier = Modifier.fillMaxSize().layerBackdrop(subBgBackdrop)) {
+        Box(modifier = Modifier.fillMaxSize().glassSource(subBgBackdrop)) {
             AmbientDiffusionBackground(palette = subAmbientPalette, isDark = isDark)
         }
         androidx.compose.runtime.CompositionLocalProvider(com.prism.player.ui.components.LocalChipBackground provides subBgBackdrop) {
@@ -669,8 +670,12 @@ private fun SettingsSubPage(
                             SettingDropdownRow("主题模式", "", settings.themeMode.label, AppThemeMode.entries.map { Triple(it,it.label,"") }) { mode ->
                                 onUpdateSettings { it.copy(themeMode = mode) }
                             }
-                            SettingSwitchRow("平板模式", "开启横竖屏自由切换与宽屏排版（双栏设置、多列媒体库、追剧日历与详情页收窄优化）", settings.tabletMode) { v ->
-                                onUpdateSettings { it.copy(tabletMode = v) }
+                            SettingDropdownRow(
+                                "平板模式", "自动识别大屏，支持横竖屏切换、分栏和多列网格",
+                                settings.tabletMode.label,
+                                com.prism.player.core.settings.TabletMode.entries.map { Triple(it, it.label, "") }
+                            ) { mode ->
+                                onUpdateSettings { it.copy(tabletMode = mode) }
                             }
                             SettingSwitchRow("列表边缘回弹", "开启后，列表滑到顶部或底部边缘时会产生拉伸与回弹效果", settings.enableListOverscroll) { v ->
                                 onUpdateSettings { it.copy(enableListOverscroll = v) }
@@ -1040,6 +1045,20 @@ private fun SettingsSubPage(
                             }
                             SettingSwitchRow("显示顶部沉浸 Hero", "首页图文分离全出血轮播", settings.showHomeHero) { v ->
                                 onUpdateSettings { it.copy(showHomeHero = v) }
+                            }
+                            SettingSwitchRow("继续观看点按播放", "首页的服务器影片点按后直接续播，关闭后进入详情页", settings.playHomeContinueOnTap) { enabled ->
+                                onUpdateSettings { it.copy(playHomeContinueOnTap = enabled) }
+                            }
+                            SettingDropdownRow(
+                                title = "剧集简介",
+                                subtitle = "详情页的剧名保持不变，可选择显示整部剧或当前集的简介",
+                                selectedLabel = if (settings.showEpisodeSynopsis) "媒体详情" else "剧集详情",
+                                options = listOf(
+                                    Triple(false, "剧集详情", "显示整部剧的简介"),
+                                    Triple(true, "媒体详情", "显示当前集的简介，选集卡片不重复显示")
+                                )
+                            ) { showEpisode ->
+                                onUpdateSettings { it.copy(showEpisodeSynopsis = showEpisode) }
                             }
                             SettingSwitchRow("显示分类海报架", "电影 / 剧集 / 动漫横滑架", settings.showHomeCategoryShelves) { v ->
                                 onUpdateSettings { it.copy(showHomeCategoryShelves = v) }
