@@ -1825,7 +1825,7 @@ object PlayerBadgeLogic {
  * Pure Kotlin STRM detection & custom HTTP header parser (blocks Host / Content-Length).
  */
 object StrmHeaderLogic {
-    private val BLOCKED_HEADER_NAMES = setOf("host", "content-length", "connection", "transfer-encoding")
+    private val BLOCKED_HEADER_NAMES = setOf("host", "content-length", "connection", "transfer-encoding", "user-agent")
 
     fun parseCustomHeaders(raw: String): Map<String, String> {
         if (raw.isBlank()) return emptyMap()

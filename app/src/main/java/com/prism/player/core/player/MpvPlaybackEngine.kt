@@ -95,9 +95,7 @@ class MpvPlaybackEngine : PlaybackEngine {
     @Volatile
     private var activeUrlSession: SignedUrlSession? = null
     @Volatile
-    private var pendingHttpAuthErrorCode: Int? = null
-    @Volatile
-    private var pendingHttpAuthSourceSeq: Long = -1L
+    private var networkFailure: MpvNetworkFailure? = null
     @Volatile
     private var lastRenewalPosMs: Long = -1L
     @Volatile
@@ -131,10 +129,6 @@ class MpvPlaybackEngine : PlaybackEngine {
     private val preResolveSeq = AtomicLong(0L)
     @Volatile
     private var pendingPreResolve: Pair<Long, Deferred<Pair<SignedUrlSession, DirectAuthProbeResult>>>? = null
-    private val STRICT_HTTP_AUTH_REGEX = Regex(
-        """(?:HTTP error|Server returned)\s+(401|403|410)\b""",
-        RegexOption.IGNORE_CASE
-    )
     private val logRing = ArrayDeque<EngineLogLine>(800)
     @Volatile
     private var lastLogEmitMs: Long = 0L
@@ -204,12 +198,13 @@ class MpvPlaybackEngine : PlaybackEngine {
                     fileLoadedForCurrentOpen = false
                     playbackRestartedForCurrentOpen = false
                     lastCriticalError = null
+                    networkFailure = null
                     _state.update { it.copy(isBuffering = true, firstFrameRendered = false, isEnded = false, errorMessage = null) }
                 }
                 MPVLib.MpvEvent.MPV_EVENT_FILE_LOADED -> {
                     fileLoadedForCurrentOpen = true
                     Log.i("PrismHUD", "MPV loaded in ${android.os.SystemClock.elapsedRealtime() - openStartedMs}ms")
-                    pendingHttpAuthErrorCode = null
+                    networkFailure = null
                     // Immediately clear start property so it never pollutes the next movie/file.
                     runCatching { mpv?.setPropertyString("start", "none") }
                     addLog("info", "mpv-event", "FILE_LOADED")
@@ -227,25 +222,19 @@ class MpvPlaybackEngine : PlaybackEngine {
                     scope.launch {
                         if (openSeq.get() != loadedSeq || _state.value.currentSource == null) return@launch
                         mpv?.let { configureDolbyBase(it) }
-                        if (restore != null) {
-                            runCatching { mpv?.setPropertyDouble("speed", restore.speed.toDouble()) }
-                            runCatching { mpv?.setPropertyBoolean("pause", restore.paused) }
-                            _state.update { it.copy(isPlaying = !restore.paused, isEnded = false, speed = restore.speed) }
-                        } else {
-                            if (tuning != null) {
-                                runCatching { mpv?.setPropertyDouble("speed", tuning.speed.toDouble()) }
-                                runCatching { mpv?.setPropertyDouble("audio-delay", tuning.audioDelaySec.coerceIn(-5.0, 5.0)) }
-                                runCatching { mpv?.setPropertyDouble("sub-delay", tuning.subDelaySec.coerceIn(-10.0, 10.0)) }
-                                _state.update {
-                                    it.copy(
-                                        speed = tuning.speed,
-                                        audioDelaySec = tuning.audioDelaySec.coerceIn(-5.0, 5.0),
-                                        subDelaySec = tuning.subDelaySec.coerceIn(-10.0, 10.0)
-                                    )
-                                }
-                            }
-                            runCatching { mpv?.setPropertyBoolean("pause", targetPaused) }
-                            _state.update { it.copy(isPlaying = !targetPaused, isEnded = false) }
+                        val targetSpeed = tuning?.speed ?: restore?.speed
+                        if (targetSpeed != null) runCatching { mpv?.setPropertyDouble("speed", targetSpeed.toDouble()) }
+                        if (tuning != null) {
+                            runCatching { mpv?.setPropertyDouble("audio-delay", tuning.audioDelaySec) }
+                            runCatching { mpv?.setPropertyDouble("sub-delay", tuning.subDelaySec) }
+                        }
+                        runCatching { mpv?.setPropertyBoolean("pause", targetPaused) }
+                        _state.update {
+                            it.copy(
+                                isPlaying = !targetPaused, isEnded = false, speed = targetSpeed ?: it.speed,
+                                audioDelaySec = tuning?.audioDelaySec ?: it.audioDelaySec,
+                                subDelaySec = tuning?.subDelaySec ?: it.subDelaySec
+                            )
                         }
                         lockPrimaryVideoTrackIfDual()
                         runCatching { mpv?.setPropertyInt("video-rotate", currentRotationDeg) }
@@ -343,36 +332,44 @@ class MpvPlaybackEngine : PlaybackEngine {
                         "mpv-end",
                         "END_FILE (loaded=$fileLoadedForCurrentOpen, naturalEnd=$reachedNaturalEnd, err=${lastCriticalError ?: "none"})"
                     )
-                    // 严格 HTTP 401/403/410 签名续期恢复（仅远端非 loopback 直链、同位置最多 1 次）
-                    val authCode = pendingHttpAuthErrorCode
+                    // MPV may report a redirect failure without an HTTP status. Only retry
+                    // a failed network open, never manual stops or decoder errors.
                     val seq = openSeq.get()
+                    val failure = networkFailure
+                    val authCode = failure?.authCode
                     val session = activeUrlSession
+                    val retryNative = session?.nativeRedirects == true && !fileLoadedForCurrentOpen &&
+                        failure?.redirect == true
                     val failedUrl = lastEffectiveTargetUri.orEmpty()
                     val isRemoteDirectHttp = failedUrl.startsWith("http://", true) || failedUrl.startsWith("https://", true)
                     val isLoopback = failedUrl.startsWith("http://127.0.0.1:")
                     if (!reachedNaturalEnd &&
                         !isExecutingFallback &&
-                        authCode != null &&
-                        pendingHttpAuthSourceSeq == seq &&
+                        (authCode != null || retryNative) &&
                         session != null &&
                         !session.cancelled &&
                         isRemoteDirectHttp &&
                         !isLoopback &&
                         renewalCountForCurrentPos == 0
                     ) {
-                        pendingHttpAuthErrorCode = null
+                        networkFailure = null
                         renewalCountForCurrentPos = 1
                         lastRenewalPosMs = curPos
                         isExecutingFallback = true
-                        val snapshotPaused = runCatching { mpv?.getPropertyBoolean("pause") }.getOrNull() ?: !_state.value.isPlaying
-                        val snapshotSpeed = _state.value.speed
+                        val snapshotPaused = retryPaused(
+                            fileLoadedForCurrentOpen, pendingStartPaused,
+                            runCatching { mpv?.getPropertyBoolean("pause") }.getOrNull(), _state.value.isPlaying
+                        )
+                        val snapshotSpeed = pendingTuning?.speed ?: _state.value.speed
                         val snapshotAid = _state.value.audioTracks.firstOrNull { it.isSelected && !it.isOff }?.id
                         val snapshotSid = _state.value.subtitleTracks.firstOrNull { it.isSelected }?.id
                         val snapshotExtSubs = synchronized(pendingExternalSubsLock) { activeExternalSubs.toList() }
                         val snapshotSourceAuth = _state.value.currentSource?.authorization.orEmpty()
                         scope.launch {
                             try {
-                                val refreshed = session.refreshOnAuthFailure(failedUrl, authCode)
+                                val reason = authCode?.let { "HTTP $it" } ?: "重定向失败"
+                                val refreshed = if (authCode != null) session.refreshOnAuthFailure(failedUrl, authCode)
+                                    else session.retryNativeOpen()
                                 if (openSeq.get() != seq || session.cancelled) return@launch
                                 when (refreshed) {
                                     is RefreshResult.Refreshed -> {
@@ -399,7 +396,7 @@ class MpvPlaybackEngine : PlaybackEngine {
                                             "start",
                                             if (curPos > 0L) String.format(Locale.US, "+%.3f", curPos / 1000.0) else "none"
                                         )
-                                        Log.i("PrismHUD", "[MPV-RENEW] HTTP $authCode 续期成功，重载至 ${redactSensitiveUrl(newUrl)} (pos=${curPos}ms, paused=$snapshotPaused)")
+                                        Log.i("PrismHUD", "[MPV-RENEW] $reason 续期成功，重载至 ${redactSensitiveUrl(newUrl)} (pos=${curPos}ms, paused=$snapshotPaused)")
                                         addLog("info", "mpv-renew", "签名直链续期成功，重载至 ${redactSensitiveUrl(newUrl)} (pos=${curPos}ms)")
                                         mpv?.command(arrayOf("loadfile", newUrl, "replace"))
                                         mpv?.setPropertyBoolean("pause", snapshotPaused)
@@ -416,7 +413,12 @@ class MpvPlaybackEngine : PlaybackEngine {
                                     }
                                     is RefreshResult.Exhausted,
                                     is RefreshResult.Failed -> {
-                                        val m = "[CDN_EXPIRED] 签名直链续期后仍失效 (HTTP $authCode)"
+                                        val code = (refreshed as? RefreshResult.Failed)?.code ?: 0
+                                        val m = when {
+                                            code > 0 -> "重新解析播放地址失败 (HTTP $code)"
+                                            authCode != null -> "[CDN_EXPIRED] 重新解析后仍无法播放 ($reason)"
+                                            else -> "重定向失败，无法重新解析播放地址"
+                                        }
                                         Log.e("PrismHUD", m)
                                         _state.update { it.copy(isPlaying = false, isBuffering = false, errorMessage = m) }
                                     }
@@ -424,7 +426,7 @@ class MpvPlaybackEngine : PlaybackEngine {
                                 }
                             } finally {
                                 delay(400L)
-                                isExecutingFallback = false
+                                if (openSeq.get() == seq) isExecutingFallback = false
                             }
                         }
                         return
@@ -456,12 +458,12 @@ class MpvPlaybackEngine : PlaybackEngine {
                                 }
                             }
                             delay(500L)
-                            isExecutingFallback = false
+                            if (openSeq.get() == seq) isExecutingFallback = false
                         }
                         return
                     }
                     val errMsg = if (!fileLoadedForCurrentOpen && !isExecutingFallback) {
-                        lastCriticalError ?: "片源无法打开或服务器拒绝连接（请点击诊断查看详情或切换内核）"
+                        failure?.message ?: lastCriticalError ?: "片源无法打开或服务器拒绝连接（请点击诊断查看详情或切换内核）"
                     } else null
                     _state.update {
                         it.copy(
@@ -607,12 +609,11 @@ class MpvPlaybackEngine : PlaybackEngine {
                 level == MPVLib.MpvLogLevel.MPV_LOG_LEVEL_WARN
             ) {
                 val p = prefix.lowercase(Locale.US)
-                if (p == "ffmpeg" || p == "stream" || p == "http") {
-                    val authMatch = STRICT_HTTP_AUTH_REGEX.find(text)
-                    val code = authMatch?.groupValues?.getOrNull(1)?.toIntOrNull()
-                    if (code != null) {
-                        pendingHttpAuthErrorCode = code
-                        pendingHttpAuthSourceSeq = openSeq.get()
+                val channel = p.substringBefore('/')
+                if (channel == "ffmpeg" || channel == "stream" || channel == "http") {
+                    val error = MpvNetworkFailure.parse(text)
+                    if (error != null && (error.status != null || networkFailure?.status == null)) {
+                        networkFailure = error
                     }
                 }
             }
@@ -922,6 +923,7 @@ class MpvPlaybackEngine : PlaybackEngine {
         )
         val instance = mpv ?: return
         val targetUri = lastEffectiveTargetUri
+        val seq = openSeq.get()
         isExecutingFallback = true
         lastCriticalError = null
         _state.update { it.copy(errorMessage = null) }
@@ -932,17 +934,19 @@ class MpvPlaybackEngine : PlaybackEngine {
                 _renderConfig.update { it.copy(voPreset = VoPreset.DEFAULT, hwdecMode = HwdecMode.MEDIACODEC_COPY) }
                 runCatching { instance.setPropertyString("vo", "null") }
                 delay(90L)
+                if (openSeq.get() != seq) return@launch
                 runCatching { instance.setPropertyString("hwdec", effectiveHwdecValue(HwdecMode.MEDIACODEC_COPY)) }
                 applyVoAfterSurfaceReady(instance)
                 if (targetUri != null) {
                     delay(180L)
+                    if (openSeq.get() != seq) return@launch
                     pendingStartPositionMs = _state.value.positionMs.coerceAtLeast(0L)
                     instance.command(arrayOf("loadfile", targetUri, "replace"))
                     instance.setPropertyBoolean("pause", false)
                 }
             }.onFailure { addLog("error", "vo-fallback", "回退 vo=gpu 失败: ${it.message}") }
             delay(700L)
-            isExecutingFallback = false
+            if (openSeq.get() == seq) isExecutingFallback = false
         }
     }
 
@@ -1026,6 +1030,11 @@ class MpvPlaybackEngine : PlaybackEngine {
 
     override fun open(source: MediaSource, startPositionMs: Long, startPaused: Boolean) {
         if (appContext == null || mpv == null) return
+        // Invalidate delayed callbacks even when executeOpen must wait for a Surface.
+        openSeq.incrementAndGet()
+        activeUrlSession?.cancel()
+        activeUrlSession = null
+        networkFailure = null
         val isDvP5Session = forceDvP5ForPendingOpen || looksLikeDvP5Metadata(source)
         forceDvP5ForPendingOpen = false
         openStartedMs = android.os.SystemClock.elapsedRealtime()
@@ -1055,7 +1064,7 @@ class MpvPlaybackEngine : PlaybackEngine {
         pendingPreResolve?.second?.cancel()
         pendingPreResolve = null
         val entryForPreResolve = source.entryUri.ifBlank { source.uri }
-        val shouldPreResolve = !source.isLocalUri &&
+        val shouldPreResolve = !source.canOpenDirectlyInMpv() && !source.isLocalUri &&
             (source.uri.startsWith("http://", true) || source.uri.startsWith("https://", true)) &&
             !source.uri.startsWith("http://127.0.0.1:") &&
             !VideoTransformMath.isManifestUrl(entryForPreResolve)
@@ -1115,8 +1124,7 @@ class MpvPlaybackEngine : PlaybackEngine {
         diskReadaheadBoostJob = null
         activeUrlSession?.cancel()
         activeUrlSession = null
-        pendingHttpAuthErrorCode = null
-        pendingHttpAuthSourceSeq = -1L
+        networkFailure = null
         pendingRestore = null
         renewalCountForCurrentPos = 0
         lastRenewalPosMs = -1L
@@ -1186,10 +1194,14 @@ class MpvPlaybackEngine : PlaybackEngine {
                             mediaKey = "${source.serverId.orEmpty()}|${source.mediaItemId.orEmpty()}|${source.mediaSourceId.orEmpty()}",
                             requireStrictRangeProbe = false
                         )
-                        val r = s.resolveDirectUrlForPlayback(
-                            checkAuthHeader = source.authorization.isNotBlank(),
-                            probeClient = mpvPreResolveHttpClient
-                        )
+                        val r = if (source.canOpenDirectlyInMpv()) {
+                            s.openWithNativeRedirects()
+                        } else {
+                            s.resolveDirectUrlForPlayback(
+                                checkAuthHeader = source.authorization.isNotBlank(),
+                                probeClient = mpvPreResolveHttpClient
+                            )
+                        }
                         s to r
                     }
                     activeUrlSession = session
@@ -1420,8 +1432,7 @@ class MpvPlaybackEngine : PlaybackEngine {
         diskReadaheadBoostJob = null
         activeUrlSession?.cancel()
         activeUrlSession = null
-        pendingHttpAuthErrorCode = null
-        pendingHttpAuthSourceSeq = -1L
+        networkFailure = null
         pendingRestore = null
         renewalCountForCurrentPos = 0
         lastRenewalPosMs = -1L

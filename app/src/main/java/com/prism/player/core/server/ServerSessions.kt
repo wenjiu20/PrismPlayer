@@ -62,6 +62,7 @@ internal object ServerSessions {
         val name = if (server.protocol == ServerProtocol.EMBY) "X-Emby-Authorization" else "Authorization"
         builder.header(name, identity.header(server.id, server.username, server.accessToken))
             .header("X-Emby-Token", server.accessToken)
+            .header("User-Agent", com.prism.player.core.network.PrismUserAgent.forServer(server.customUserAgent, server.customHttpHeaders))
             .tag(SessionInterceptor.Account::class.java, SessionInterceptor.Account(server.id))
     }
 
@@ -70,6 +71,7 @@ internal object ServerSessions {
         return repo.servers.value.singleOrNull { server ->
             server.protocol == ServerProtocol.FEINIU && server.accessToken.isNotBlank() &&
                 (id == null || id == server.id) && server.allLines().any { line ->
+                    if (line.isEmpty()) return@any false
                     val root = (FeiniuMediaClient.apiRoot(line) + "/api/v1/sys/img/").toHttpUrlOrNull()
                     root != null && root.scheme == url.scheme && root.host == url.host &&
                         root.port == url.port && url.encodedPath.startsWith(root.encodedPath)

@@ -552,7 +552,7 @@ object PrismDownloadManager {
                             entryUri = o.optString("entryUri"),
                             userAgent = o.optString("userAgent"),
                             authorization = o.optString("authorization"),
-                            customHeaders = hdrs,
+                            customHeaders = hdrs.filterKeys { !it.equals("User-Agent", true) },
                             localFilePath = o.optString("localFilePath"),
                             downloadedBytes = o.optLong("downloadedBytes", 0L),
                             totalBytes = o.optLong("totalBytes", -1L),

@@ -161,6 +161,7 @@ import androidx.compose.animation.animateColorAsState
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 fun MediaLibraryScreen(
+    homeLaunch: HomeLaunch,
     settings: PrismSettings,
     capabilities: EngineCapabilities,
     recentItems: List<RecentPlaybackItem>,
@@ -288,6 +289,7 @@ fun MediaLibraryScreen(
     val displayedHeroIdx = actualPageIndex(pagerState.currentPage)
     val activeHeroItem = serverHeroItems.getOrNull(displayedHeroIdx)
     val listState = rememberLazyListState()
+    val listDragged by listState.interactionSource.collectIsDraggedAsState()
     val heroDragged by pagerState.interactionSource.collectIsDraggedAsState()
     val heroAtTop by remember(listState) { derivedStateOf { listState.firstVisibleItemIndex == 0 } }
     val heroAutoVisible = homeActive && heroPosterVisible && effectiveShowHero && heroAtTop && !showPageEditor
@@ -323,6 +325,14 @@ fun MediaLibraryScreen(
     var readyImage by remember { mutableStateOf<String?>(null) }
     val visibleKey = activeHeroItem?.let { "${it.serverId}:${it.id}:${it.primaryTag}:${it.backdropTag}:$isWideHero" }
     val currentReady = visibleKey != null && visibleKey == readyImage
+    val entrance = rememberHomeEntrance(
+        launch = homeLaunch,
+        active = homeActive && heroPosterVisible,
+        hasContent = (effectiveShowHero && activeHeroItem != null) ||
+            (effectiveShowContinue && serverResumeItems.isNotEmpty()) || libraryShelves.isNotEmpty(),
+        posterReady = !effectiveShowHero || activeHeroItem == null || currentReady,
+        dragging = listDragged || heroDragged
+    )
     val prefetchedHeroKeys = remember(heroIdsKey, isWideHero) { mutableSetOf<String>() }
     LaunchedEffect(heroIdsKey, isWideHero, currentReady, heroPosterVisible, effectiveShowHero, pagerState.settledPage, pagerState.isScrollInProgress) {
         if (!currentReady || !heroPosterVisible || !effectiveShowHero || serverHeroItems.isEmpty()) return@LaunchedEffect
@@ -695,7 +705,9 @@ fun MediaLibraryScreen(
                                                         } else heroHeightPx
                                                         val p = (offset / heroHeightPx).coerceIn(0f, 1f)
                                                         translationY = offset * 0.22f
-                                                        scaleX = 1f + p * 0.03f + pull.distanceFraction.coerceAtMost(1.5f) * .04f
+                                                        val entering = 1f - homeEntranceFraction(entrance, 0f, 590f)
+                                                        alpha = 1f - entering * .66f
+                                                        scaleX = 1f + entering * .078f + p * 0.03f + pull.distanceFraction.coerceAtMost(1.5f) * .04f
                                                         scaleY = scaleX
                                                     }
                                             ) {
@@ -770,7 +782,9 @@ fun MediaLibraryScreen(
                                             .align(if (isTabletLandscape) Alignment.BottomStart else Alignment.BottomCenter)
                                             .then(if (isTabletLandscape) Modifier.widthIn(max = 560.dp).fillMaxWidth() else Modifier.fillMaxWidth())
                                             .graphicsLayer {
-                                                alpha = com.prism.player.core.player.HeroTransitionMath.pagerTextAlpha(
+                                                val reveal = homeEntranceFraction(entrance, 85f, 450f)
+                                                translationY = (1f - reveal) * 18.dp.toPx()
+                                                alpha = reveal * com.prism.player.core.player.HeroTransitionMath.pagerTextAlpha(
                                                     pagerState.currentPageOffsetFraction
                                                 )
                                             }
@@ -1009,7 +1023,7 @@ fun MediaLibraryScreen(
             }
 
             // 2. 按服务器自定义顺序渲染首页组件（继续观看 / 我的媒体 / 各媒体库书架 / 资源统计）
-            orderedHomeModuleKeys.forEach { moduleKey ->
+            orderedHomeModuleKeys.forEachIndexed { row, moduleKey ->
                 when {
                     moduleKey == "continue_watching" -> {
                     if (effectiveShowContinue) {
@@ -1040,7 +1054,7 @@ fun MediaLibraryScreen(
                             contentPadding = PaddingValues(horizontal = 18.dp),
                             horizontalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
-                            items(serverResumeItems, key = { it.id }) { item ->
+                            itemsIndexed(serverResumeItems, key = { _, item -> item.id }) { index, item ->
                                 val resumePlacement = remember { CardPlacement() }
                                 val interactionSource = remember { MutableInteractionSource() }
                                 val pressed by interactionSource.collectIsPressedAsState()
@@ -1078,7 +1092,7 @@ fun MediaLibraryScreen(
                                     )
                                 }
                                 Column(
-                                    Modifier.animateItem().width(resumeWidth)
+                                    Modifier.animateItem().width(resumeWidth).posterEntrance(entrance, row, index)
                                         .combinedClickable(
                                             interactionSource = interactionSource,
                                             indication = null,
@@ -1209,11 +1223,12 @@ fun MediaLibraryScreen(
                             contentPadding = PaddingValues(horizontal = 18.dp),
                             horizontalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
-                            items(localItems, key = { it.source.uri }) { item ->
+                            itemsIndexed(localItems, key = { _, item -> item.source.uri }) { index, item ->
                                 val progress = if (item.durationMs > 0L) (item.lastPositionMs.toFloat() / item.durationMs.toFloat()).coerceIn(0f, 1f) else 0f
                                 Box(
                                     modifier = Modifier
                                         .width(resumeWidth)
+                                        .posterEntrance(entrance, row, index)
                                         .aspectRatio(16f / 9f)
                                         .clip(RoundedCornerShape(16.dp))
                                         .background(Brush.linearGradient(listOf(Color(0xFF1D2C4D), Color(0xFF0C111E))))
@@ -1260,7 +1275,7 @@ fun MediaLibraryScreen(
                             contentPadding = PaddingValues(horizontal = 18.dp),
                             horizontalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
-                            items(libraryShelves, key = { "mymedia_${it.view.id}" }) { shelf ->
+                            itemsIndexed(libraryShelves, key = { _, shelf -> "mymedia_${shelf.view.id}" }) { index, shelf ->
                                 val view = shelf.view
                                 val coverUrl = view.imageUrl.ifBlank {
                                     shelf.items.firstOrNull()?.backdropUrl?.ifBlank { shelf.items.firstOrNull()?.primaryUrl }.orEmpty()
@@ -1268,6 +1283,7 @@ fun MediaLibraryScreen(
                                 Column(
                                     modifier = Modifier
                                         .width(libraryWidth)
+                                        .posterEntrance(entrance, row, index)
                                         .clickable { onOpenBrowseView(view) },
                                     verticalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
@@ -1352,8 +1368,9 @@ fun MediaLibraryScreen(
                                         contentPadding = PaddingValues(horizontal = 18.dp),
                                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                                     ) {
-                                        items(shelf.items, key = { it.id }) { item ->
+                                        itemsIndexed(shelf.items, key = { _, item -> item.id }) { index, item ->
                                             PosterShelfCard(
+                                                modifier = Modifier.posterEntrance(entrance, row, index),
                                                 item = item,
                                                 cardWidth = shelfWidth,
                                                 surface = cardSurface,
@@ -1815,6 +1832,7 @@ private fun SectionHeaderRow(
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun PosterShelfCard(
+    modifier: Modifier,
     item: MediaItem,
     cardWidth: androidx.compose.ui.unit.Dp,
     surface: Color,
@@ -1830,7 +1848,7 @@ private fun PosterShelfCard(
     val cardPlacement = remember { CardPlacement() }
     val interactionSource = remember { MutableInteractionSource() }
     Column(
-        modifier = Modifier
+        modifier = modifier
             .width(cardWidth)
             // 真果冻按压：海报卡片按下时横向略鼓、纵向压扁（统一 5%：横向 -2.5%、纵向 -5.0%），松手带过冲回弹
             .fluidGlassPress(

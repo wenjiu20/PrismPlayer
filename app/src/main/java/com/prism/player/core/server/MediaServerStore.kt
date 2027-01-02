@@ -30,6 +30,15 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.ensureActive
 
+// A failed module must not cancel its siblings or turn a cached list into an empty success.
+internal suspend fun <T> homeModule(block: suspend () -> T): T? = try {
+    block()
+} catch (cancel: kotlinx.coroutines.CancellationException) {
+    throw cancel
+} catch (_: Exception) {
+    null
+}
+
 class MediaServerStore(context: Context) {
     private val appContext = context.applicationContext
     suspend fun removeResume(item: MediaItem): String {
@@ -184,6 +193,7 @@ class MediaServerStore(context: Context) {
             repo.upsert(s.copy(lastActiveAtMs = System.currentTimeMillis()), setActive = false)
         }
         val snap = HomeSnapshotCache.load(appContext, serverId)
+        _views.value = snap?.libraryShelves.orEmpty().map { it.view }
         _nextUpItems.value = emptyList()
         _heroItems.value = snap?.heroItems.orEmpty()
         _heroLastRefreshElapsedMs.value = if (_heroItems.value.isEmpty()) 0L else android.os.SystemClock.elapsedRealtime()
@@ -224,7 +234,15 @@ class MediaServerStore(context: Context) {
             _isLoading.value = true
             _statusMessage.value = null
             val res = runCatching {
-                val authed = client.authenticate(baseUrl, protocol, displayName, username, password).copy(backupUrls = backups, autoFailover = auto, remark = remark.trim(), serverIcon = icon)
+                val primary = normalizeServerBaseUrl(baseUrl)
+                require(primary.isNotBlank()) { "服务器地址无效" }
+                val validBackups = backups.mapIndexed { index, value ->
+                    normalizeServerBaseUrl(value, primary.substringBefore("://")).also {
+                        require(it.isNotBlank()) { "备用线路 ${index + 1} 地址无效" }
+                    }
+                }.distinct()
+                val authed = client.authenticate(primary, protocol, displayName, username, password)
+                    .copy(backupUrls = validBackups, autoFailover = auto, remark = remark.trim(), serverIcon = icon)
                 val withStats = client.pingAndStats(authed)
                 repo.upsert(withStats, setActive = true)
                 refreshActiveServer(refreshStats = false)
@@ -273,7 +291,7 @@ class MediaServerStore(context: Context) {
         val lines = latest.allLines()
         if (lines.size > 1) {
             for (idx in lines.indices) {
-                if (idx == latest.activeLineIndex) continue
+                if (idx == latest.activeLineIndex || lines[idx].isEmpty()) continue
                 val res = client.testLineLatency(lines[idx], latest.protocol)
                 val ms = res.getOrNull()
                 if (ms != null) {
@@ -292,9 +310,7 @@ class MediaServerStore(context: Context) {
     }
 
     fun switchToNextLine(server: MediaServerConfig): MediaServerConfig {
-        val lines = server.allLines()
-        if (lines.size <= 1) return server
-        val nextIdx = (server.activeLineIndex + 1) % lines.size
+        val nextIdx = server.nextValidLineIndex() ?: return server
         val updated = server.copy(activeLineIndex = nextIdx)
         repo.upsert(updated, setActive = false)
         if (repo.activeServerId.value == server.id) refreshActiveServer()
@@ -338,12 +354,17 @@ class MediaServerStore(context: Context) {
             return
         }
         if (server.accessToken.isBlank()) return
+        if (server.effectiveBaseUrl().isEmpty()) {
+            _statusMessage.value = "没有可用的服务器地址，请编辑线路"
+            return
+        }
         if (forceRefreshHero && _homePullRefreshing.value) return
         if (forceRefreshHero) _homePullRefreshing.value = true
         val generation = ++homeRefreshGeneration
         scope.launch {
             _isLoading.value = true
             runCatching {
+                kotlinx.coroutines.supervisorScope {
                 val todayKey = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
                 // 冷启动或距离上次全量同步超过 30 分钟时自动静默刷新一次媒体库与书架；
                 // 30 分钟内切回前台且已有本地缓存时，仅轻量同步继续观看/下一集，避免频繁请求耗电；
@@ -355,39 +376,47 @@ class MediaServerStore(context: Context) {
                     _libraryShelves.value.isNotEmpty() && withinLibrarySyncCooldown
 
                 // pingAndStats 与核心内容请求完全并行，不再串行阻塞首页刷新
-                val statsDeferred = if (refreshStats) async { runCatching { client.pingAndStats(server) }.getOrNull() } else null
-                val resumeDeferred = async { client.fetchResumeItems(server) }
-                val nextUpDeferred = async { client.fetchNextUpItems(server) }
+                val statsDeferred = if (refreshStats) async { homeModule { client.pingAndStats(server) } } else null
+                val resumeDeferred = async {
+                    homeModule {
+                        client.fetchResumeItems(server, strict = true)
+                            .distinctBy { it.seriesId?.takeIf(String::isNotBlank) ?: it.id }
+                    }
+                }
+                val nextUpDeferred = async { homeModule { client.fetchNextUpItems(server, strict = true) } }
 
                 if (lightweightForeground) {
-                    val rawResume = resumeDeferred.await()
-                    val newNextUp = nextUpDeferred.await()
+                    val rawResume = resumeDeferred.await() ?: _resumeItems.value.filter { it.resumeMs > 0L }
+                    val newNextUp = nextUpDeferred.await() ?: _nextUpItems.value
                     val updated = statsDeferred?.await() ?: server
-                    if (repo.activeServerId.value != server.id) return@runCatching
+                    if (repo.activeServerId.value != server.id) return@supervisorScope
                     if (refreshStats && updated != server && server in repo.servers.value) repo.upsert(updated, setActive = false)
                     val mergedResume = ContinueWatchingLogic.mergeContinueWatchingQueue(
                         resumeItems = rawResume,
                         nextUpItems = newNextUp,
                         localTouchMs = loadLocalTouchesForServer(server.id)
                     )
-                    if (generation != homeRefreshGeneration || repo.activeServerId.value != server.id || repo.servers.value.none { it.id == server.id && it.accessToken == server.accessToken }) return@runCatching
+                    if (generation != homeRefreshGeneration || repo.activeServerId.value != server.id || repo.servers.value.none { it.id == server.id && it.accessToken == server.accessToken }) return@supervisorScope
                     _nextUpItems.value = newNextUp
                     if (!holdResumeOrderForPlayer) _resumeItems.value = mergedResume
                     val savedDayKey = HomeSnapshotCache.loadSavedDayKey(appContext, server.id).ifBlank { todayKey }
                     HomeSnapshotCache.save(appContext, server.id, HomeSnapshotData(_heroItems.value, _resumeItems.value, _libraryShelves.value, savedDayKey))
-                    return@runCatching
+                    return@supervisorScope
                 }
 
                 // Timed rotation belongs to refreshHeroBatchSilently, never to foreground sync.
                 val shouldRefreshHeroPool = forceRefreshHero || _heroItems.value.isEmpty()
 
-                val viewsDeferred = async { client.fetchViewsResult(server) }
+                val viewsDeferred = async {
+                    homeModule { client.fetchViewsResult(server) }
+                        ?: MediaServerClient.ViewsFetchResult(emptyList(), success = false)
+                }
                 val heroDeferred = if (shouldRefreshHeroPool) {
                     val seed = System.nanoTime() xor server.id.hashCode().toLong()
                     val prevIds = _heroItems.value.map { it.id }.toSet()
                     async {
-                        client.fetchHeroRecommendationPool(server, shuffleSeed = seed, excludeIds = prevIds)
-                            .ifEmpty { client.fetchLatestItems(server) }
+                        homeModule { client.fetchHeroRecommendationPool(server, shuffleSeed = seed, excludeIds = prevIds) }
+                            .orEmpty().ifEmpty { homeModule { client.fetchLatestItems(server) }.orEmpty() }
                     }
                 } else null
 
@@ -397,38 +426,44 @@ class MediaServerStore(context: Context) {
                         if (generation == homeRefreshGeneration) {
                             _statusMessage.value = "服务器认证已失效（HTTP ${viewsResult.httpCode}），请编辑服务器重新验证登录"
                         }
-                        return@runCatching
+                        return@supervisorScope
                     }
-                    if (foreground && _libraryShelves.value.isNotEmpty()) return@runCatching
-                    if (generation == homeRefreshGeneration) {
+                    if (generation == homeRefreshGeneration && (!foreground || _libraryShelves.value.isEmpty())) {
                         _statusMessage.value = "同步媒体库失败: ${viewsResult.errorMessage ?: "网络不可达"}"
                     }
-                    return@runCatching
                 }
                 val fetchedViews = viewsResult.views
+                val cachedShelves = _libraryShelves.value.associateBy { it.view.id }
 
                 // 拿到媒体库列表后立即以更高并发拉取书架，同时先完成首屏 Hero + 继续观看并第一时间刷新 UI
                 val shelvesDeferred = async {
+                    if (!viewsResult.success) return@async cachedShelves.values.toList()
                     fetchedViews.chunked(6).flatMap { batch ->
                         if (generation != homeRefreshGeneration) emptyList()
-                        else batch.map { view -> async { client.fetchShelfItems(server, view, limit = 12) } }.awaitAll()
+                        else batch.map { view ->
+                            async {
+                                homeModule { client.fetchShelfItems(server, view, limit = 12) }
+                                    ?: cachedShelves[view.id]?.copy(view = view)
+                                    ?: MediaLibraryShelf(view, 0, emptyList())
+                            }
+                        }.awaitAll()
                     }
                 }
 
-                val rawResume = resumeDeferred.await()
-                val newNextUp = nextUpDeferred.await()
+                val rawResume = resumeDeferred.await() ?: _resumeItems.value.filter { it.resumeMs > 0L }
+                val newNextUp = nextUpDeferred.await() ?: _nextUpItems.value
                 val mergedResume = ContinueWatchingLogic.mergeContinueWatchingQueue(
                     resumeItems = rawResume,
                     nextUpItems = newNextUp,
                     localTouchMs = loadLocalTouchesForServer(server.id)
                 )
                 val newHero = if (shouldRefreshHeroPool) {
-                    heroDeferred?.await().orEmpty().ifEmpty { mergedResume.take(6) }
+                    heroDeferred?.await().orEmpty().ifEmpty { _heroItems.value.ifEmpty { mergedResume.take(6) } }
                 } else emptyList()
 
-                if (generation != homeRefreshGeneration || repo.activeServerId.value != server.id || repo.servers.value.none { it.id == server.id && it.accessToken == server.accessToken }) return@runCatching
+                if (generation != homeRefreshGeneration || repo.activeServerId.value != server.id || repo.servers.value.none { it.id == server.id && it.accessToken == server.accessToken }) return@supervisorScope
                 // 首屏数据（轮播图、继续观看、媒体库入口）立即落盘渲染，不等全部分类书架全部结束
-                _views.value = fetchedViews
+                if (viewsResult.success) _views.value = fetchedViews
                 _nextUpItems.value = newNextUp
                 if (!holdResumeOrderForPlayer) _resumeItems.value = mergedResume
                 if (shouldRefreshHeroPool && newHero.isNotEmpty()) {
@@ -441,20 +476,22 @@ class MediaServerStore(context: Context) {
                 if (!shouldRefreshHeroPool) {
                     val missing = _heroItems.value.map { it.id }.filterNot { it in refreshed }
                     if (missing.isNotEmpty()) {
-                        client.fetchCurrentHeroItems(server, missing).associateByTo(refreshed) { it.id }
+                        homeModule { client.fetchCurrentHeroItems(server, missing) }?.associateByTo(refreshed) { it.id }
                     }
                 }
                 val updated = statsDeferred?.await() ?: server
                 if (refreshStats && updated != server && server in repo.servers.value) repo.upsert(updated, setActive = false)
 
-                if (generation != homeRefreshGeneration || repo.activeServerId.value != server.id || repo.servers.value.none { it.id == server.id && it.accessToken == server.accessToken }) return@runCatching
+                if (generation != homeRefreshGeneration || repo.activeServerId.value != server.id || repo.servers.value.none { it.id == server.id && it.accessToken == server.accessToken }) return@supervisorScope
                 if (!shouldRefreshHeroPool) {
                     _heroItems.value = _heroItems.value.map { refreshed[it.id] ?: it }
                 }
                 _libraryShelves.value = newShelves
-                lastFullLibrarySyncElapsedMs = android.os.SystemClock.elapsedRealtime()
+                if (viewsResult.success) lastFullLibrarySyncElapsedMs = android.os.SystemClock.elapsedRealtime()
                 HomeSnapshotCache.save(appContext, server.id, HomeSnapshotData(_heroItems.value, _resumeItems.value, newShelves, todayKey))
+                }
             }.onFailure {
+                if (it is kotlinx.coroutines.CancellationException) throw it
                 if (generation == homeRefreshGeneration) _statusMessage.value = "刷新失败: ${it.message}"
             }
             if (generation == homeRefreshGeneration) _isLoading.value = false

@@ -18,21 +18,20 @@ import java.util.concurrent.TimeUnit
 
 class MediaServerClient {
     private val jsonType = "application/json; charset=utf-8".toMediaType()
-    private val client = OkHttpClient.Builder()
+    private val client = com.prism.player.core.network.PrismHttp.builder()
+        .addInterceptor { chain ->
+            val req = chain.request()
+            val next = if (req.header("User-Agent").isNullOrBlank()) {
+                req.newBuilder().header("User-Agent", com.prism.player.core.network.PrismUserAgent.default).build()
+            } else req
+            chain.proceed(next)
+        }
         .addInterceptor(SessionInterceptor(ServerSessions::reject))
         .connectTimeout(12, TimeUnit.SECONDS)
         .readTimeout(20, TimeUnit.SECONDS)
         .followRedirects(true)
         .followSslRedirects(true)
         .build()
-
-    private fun normalizeBaseUrl(raw: String): String {
-        var u = raw.trim().trimEnd('/')
-        if (!u.startsWith("http://") && !u.startsWith("https://")) {
-            u = "http://$u"
-        }
-        return u
-    }
 
     private fun applyAuth(builder: Request.Builder, server: MediaServerConfig) =
         ServerSessions.authorize(builder, server)
@@ -75,10 +74,11 @@ class MediaServerClient {
         password: String,
         serverId: String = UUID.randomUUID().toString()
     ): MediaServerConfig = withContext(Dispatchers.IO) {
+        val initialBaseUrl = normalizeServerBaseUrl(rawBaseUrl)
+        require(initialBaseUrl.isNotEmpty()) { "服务器地址无效" }
         if (protocol == ServerProtocol.FEINIU) {
-            return@withContext feiniuClient.authenticate(rawBaseUrl, displayName, username, password, serverId)
+            return@withContext feiniuClient.authenticate(initialBaseUrl, displayName, username, password, serverId)
         }
-        val initialBaseUrl = normalizeBaseUrl(rawBaseUrl)
         val bodyJson = JSONObject().apply {
             put("Username", username.trim())
             put("Pw", password)
@@ -137,7 +137,7 @@ class MediaServerClient {
 
     private fun probe(line: String): Probe? = runCatching {
         val start = android.os.SystemClock.elapsedRealtime()
-        val req = Request.Builder().url("${normalizeBaseUrl(line)}/System/Info/Public").cacheControl(okhttp3.CacheControl.FORCE_NETWORK).build()
+        val req = Request.Builder().url("${normalizeServerBaseUrl(line)}/System/Info/Public").cacheControl(okhttp3.CacheControl.FORCE_NETWORK).build()
         probeClient.newCall(req).execute().use { response ->
             check(response.isSuccessful)
             val obj = JSONObject(response.body?.string().orEmpty())
@@ -150,9 +150,11 @@ class MediaServerClient {
 
     suspend fun testLineLatency(lineUrl: String, protocol: ServerProtocol): Result<Long> = withContext(Dispatchers.IO) {
         runCatching {
+            val normalized = normalizeServerBaseUrl(lineUrl)
+            require(normalized.isNotEmpty()) { "线路地址无效" }
             when (protocol) {
-                ServerProtocol.FEINIU -> feiniuClient.probeLatency(lineUrl)
-                else -> probe(lineUrl)?.delay
+                ServerProtocol.FEINIU -> feiniuClient.probeLatency(normalized)
+                else -> probe(normalized)?.delay
             } ?: error("无法识别媒体服务器")
         }
     }
@@ -181,7 +183,7 @@ class MediaServerClient {
         recentProbes.remove(server.effectiveBaseUrl())
         if (server.autoFailover && lines.size > 1) {
             for (index in lines.indices) {
-                if (index == current) continue
+                if (index == current || lines[index].isEmpty()) continue
                 val backup = probe(lines[index]) ?: continue
                 if (server.publicServerId.isBlank() || backup.id == server.publicServerId) {
                     return@withContext server.copy(
@@ -241,10 +243,10 @@ class MediaServerClient {
                 ViewsFetchResult(emptyList(), success = false, httpCode = -1, errorMessage = it.message)
             }
         }
-        val req = Request.Builder().url("${server.effectiveBaseUrl()}/Users/${server.userId}/Views").apply {
-            applyAuth(this, server)
-        }.get().build()
         runCatching {
+            val req = Request.Builder().url("${server.effectiveBaseUrl()}/Users/${server.userId}/Views").apply {
+                applyAuth(this, server)
+            }.get().build()
             client.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) {
                     return@use ViewsFetchResult(
@@ -254,8 +256,7 @@ class MediaServerClient {
                         errorMessage = "HTTP ${resp.code}"
                     )
                 }
-                val items = JSONObject(resp.body?.string().orEmpty()).optJSONArray("Items")
-                    ?: return@use ViewsFetchResult(emptyList(), success = true, httpCode = resp.code)
+                val items = JSONObject(resp.body?.string().orEmpty()).getJSONArray("Items")
                 val list = buildList {
                     for (i in 0 until items.length()) {
                         val o = items.getJSONObject(i)
@@ -377,7 +378,7 @@ class MediaServerClient {
     suspend fun fetchShelfItems(server: MediaServerConfig, view: MediaLibraryView, limit: Int = 12): MediaLibraryShelf =
         withContext(Dispatchers.IO) {
             if (server.protocol == ServerProtocol.FEINIU) {
-                val res = feiniuClient.fetchItemsInView(server, view.id, limit = limit, startIndex = 0)
+                val res = feiniuClient.fetchItemsInView(server, view.id, limit = limit, startIndex = 0, strict = true)
                 return@withContext MediaLibraryShelf(view, res.totalCount, res.items)
             }
             val includeTypes = includeItemTypesForView(view.collectionType)
@@ -417,16 +418,14 @@ class MediaServerClient {
                 "?ParentId=${view.id}&IncludeItemTypes=$includeTypes&Recursive=true" +
                 "&SortBy=DateLastContentAdded,DateCreated&SortOrder=Descending&Limit=$limit&EnableUserData=true&Fields=$fields"
             val req = Request.Builder().url(fallbackUrl).apply { applyAuth(this, server) }.get().build()
-            runCatching {
-                client.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) return@use MediaLibraryShelf(view, exactTotal, emptyList())
-                    val root = JSONObject(resp.body?.string().orEmpty())
-                    val total = root.optInt("TotalRecordCount", exactTotal)
-                    val arr = root.optJSONArray("Items") ?: JSONArray()
-                    val items = enrichSeriesEpisodeCounts(server, parseItemsArray(server, arr).distinctBy { it.id })
-                    MediaLibraryShelf(view, if (total > 0) total else items.size, items)
-                }
-            }.getOrDefault(MediaLibraryShelf(view, exactTotal, emptyList()))
+            client.newCall(req).execute().use { resp ->
+                check(resp.isSuccessful) { "HTTP ${resp.code}" }
+                val root = JSONObject(resp.body?.string().orEmpty())
+                val total = root.optInt("TotalRecordCount", exactTotal)
+                val arr = root.getJSONArray("Items")
+                val items = enrichSeriesEpisodeCounts(server, parseItemsArray(server, arr).distinctBy { it.id })
+                MediaLibraryShelf(view, if (total > 0) total else items.size, items)
+            }
         }
 
     data class SeriesScheduleEpisode(
@@ -933,7 +932,7 @@ class MediaServerClient {
 
     suspend fun fetchResumeItems(server: MediaServerConfig, strict: Boolean = false): List<MediaItem> = withContext(Dispatchers.IO) {
         if (server.protocol == ServerProtocol.FEINIU) {
-            return@withContext feiniuClient.fetchResumeItems(server)
+            return@withContext feiniuClient.fetchResumeItems(server, strict = strict)
         }
         val url = "${server.effectiveBaseUrl()}/Users/${server.userId}/Items/Resume" +
             "?Limit=24&Recursive=true&MediaTypes=Video" +
@@ -944,16 +943,14 @@ class MediaServerClient {
         raw.distinctBy { it.seriesId?.takeIf { sid -> sid.isNotBlank() } ?: it.id }
     }
 
-    suspend fun fetchNextUpItems(server: MediaServerConfig): List<MediaItem> = withContext(Dispatchers.IO) {
+    suspend fun fetchNextUpItems(server: MediaServerConfig, strict: Boolean = false): List<MediaItem> = withContext(Dispatchers.IO) {
         if (server.protocol == ServerProtocol.FEINIU) {
             return@withContext emptyList()
         }
         val url = "${server.effectiveBaseUrl()}/Shows/NextUp" +
             "?UserId=${server.userId}&Limit=24" +
             "&Fields=Overview,PremiereDate,ImageTags,ProductionYear,CommunityRating,RecursiveItemCount,ProviderIds"
-        runCatching {
-            fetchItemList(server, url).distinctBy { it.seriesId?.takeIf { sid -> sid.isNotBlank() } ?: it.id }
-        }.getOrDefault(emptyList())
+        fetchItemList(server, url, strict).distinctBy { it.seriesId?.takeIf { sid -> sid.isNotBlank() } ?: it.id }
     }
 
     suspend fun fetchLatestItems(server: MediaServerConfig, limit: Int = 14): List<MediaItem> = withContext(Dispatchers.IO) {
@@ -1529,7 +1526,7 @@ class MediaServerClient {
             }
         }
         // 模块四：STRM 自定义 UA 与附加请求头（Referer / Cookie 等）
-        val customUa = server.customUserAgent.trim()
+        val customUa = com.prism.player.core.network.PrismUserAgent.forServer(server.customUserAgent, server.customHttpHeaders)
         val customHeaders = com.prism.player.core.player.StrmHeaderLogic.parseCustomHeaders(server.customHttpHeaders)
         // 模块四：302 重定向开关（关闭 = 起播前先解析跳转后的最终直链再交给播放内核；同时保留稳定入口 entryUri 供签名过期续期）
         val originalEntryUrl = finalUrl
@@ -1568,6 +1565,7 @@ class MediaServerClient {
         MediaSource(
             uri = finalUrl,
             entryUri = originalEntryUrl,
+            allowNativeRedirects = server.follow302 && !server.strmRewriteEnabled,
             displayName = title,
             userAgent = customUa,
             authorization = "",
@@ -1684,7 +1682,7 @@ class MediaServerClient {
                     (playbackMbps ?: item.bitrateMbps)?.takeIf { it > 0.0 }?.let { add(String.format(java.util.Locale.US, "%.1fMbps", it)) }
                 }.distinct().joinToString(" · ")
 
-                val customUa = server.customUserAgent.trim()
+                val customUa = com.prism.player.core.network.PrismUserAgent.forServer(server.customUserAgent, server.customHttpHeaders)
                 val customHeaders = com.prism.player.core.player.StrmHeaderLogic.parseCustomHeaders(server.customHttpHeaders).toMutableMap()
                 if (server.accessToken.isNotBlank()) {
                     customHeaders.putIfAbsent("X-Emby-Token", server.accessToken)
@@ -1735,7 +1733,7 @@ class MediaServerClient {
     }
 
     private val noRedirectClient: OkHttpClient by lazy {
-        OkHttpClient.Builder()
+        com.prism.player.core.network.PrismHttp.builder()
             .followRedirects(false)
             .followSslRedirects(false)
             .connectTimeout(8, TimeUnit.SECONDS)
@@ -1805,11 +1803,12 @@ class MediaServerClient {
             item.techSpecs?.fpsLabel?.let { add(it) }
             item.bitrateMbps?.takeIf { it > 0.0 }?.let { add(String.format(java.util.Locale.US, "%.1fMbps", it)) }
         }.distinct().joinToString(" · ")
-        val customUa = server.customUserAgent.trim()
+        val customUa = com.prism.player.core.network.PrismUserAgent.forServer(server.customUserAgent, server.customHttpHeaders)
         val customHeaders = com.prism.player.core.player.StrmHeaderLogic.parseCustomHeaders(server.customHttpHeaders)
         return MediaSource(
             uri = streamUrl,
             entryUri = streamUrl,
+            allowNativeRedirects = server.follow302 && !server.strmRewriteEnabled,
             displayName = title,
             userAgent = customUa,
             authorization = "",
@@ -1956,8 +1955,8 @@ class MediaServerClient {
         }
 
     private fun fetchItemList(server: MediaServerConfig, url: String, strict: Boolean = false): List<MediaItem> {
-        val req = Request.Builder().url(url).apply { applyAuth(this, server) }.get().build()
         return try {
+            val req = Request.Builder().url(url).apply { applyAuth(this, server) }.get().build()
             client.newCall(req).execute().use { resp ->
                 check(resp.isSuccessful) { "HTTP ${resp.code}" }
                 parseItemsArray(server, JSONObject(resp.body?.string().orEmpty()).getJSONArray("Items"))

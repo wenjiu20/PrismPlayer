@@ -1,6 +1,7 @@
 package com.prism.player.core.server
 
 import java.util.Locale
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 enum class ServerProtocol(val label: String) {
     JELLYFIN("Jellyfin"),
@@ -72,12 +73,67 @@ data class MediaServerConfig(
                 label.contains("://") || label.matches(Regex("""[^ ]+:\d+(/.*)?"""))) protocol.label else label
         }
 
-    fun allLines(): List<String> = (listOf(baseUrl) + backupUrls).map { it.trim() }.filter { it.isNotBlank() }
+    // Poster and backdrop URLs are built repeatedly from the same immutable config.
+    private val normalizedLines: List<String> by lazy {
+        val primary = normalizeServerBaseUrl(baseUrl)
+        val primaryScheme = when {
+            primary.startsWith("http://", ignoreCase = true) -> "http"
+            primary.startsWith("https://", ignoreCase = true) -> "https"
+            else -> null
+        }
+        val normalizedBackups = backupUrls.map { normalizeServerBaseUrl(it, fallbackScheme = primaryScheme) }
+        // Preserve indices of invalid saved lines.
+        listOf(primary) + normalizedBackups
+    }
+
+    fun allLines(): List<String> = normalizedLines
+
+    fun nextValidLineIndex(): Int? {
+        val lines = allLines()
+        val start = activeLineIndex.takeIf { lines.getOrNull(it)?.isNotEmpty() == true }
+            ?: lines.indexOfFirst { it.isNotEmpty() }
+        return (1 until lines.size).asSequence().map { (start + it) % lines.size }
+            .firstOrNull { lines[it].isNotEmpty() }
+    }
 
     fun effectiveBaseUrl(): String {
         val lines = allLines()
-        return lines.getOrNull(activeLineIndex.coerceIn(0, (lines.size - 1).coerceAtLeast(0))) ?: baseUrl
+        return lines.getOrNull(activeLineIndex)?.takeIf { it.isNotEmpty() }
+            ?: lines.firstOrNull { it.isNotEmpty() }.orEmpty()
     }
+}
+
+fun normalizeServerBaseUrl(raw: String, fallbackScheme: String? = null): String {
+    val input = raw.trim().trimEnd('/')
+    if (raw.trim().endsWith("://")) return ""
+    if (input.isEmpty() || input.any { it.isWhitespace() || it.isISOControl() || it in "\\?#" }) return ""
+    val explicit = input.substringBefore("://", "").lowercase(Locale.US)
+    if ("://" in input && explicit != "http" && explicit != "https") return ""
+    val rest = input.substringAfter("://")
+    val authority = rest.substringBefore('/')
+    if (authority.isEmpty() || '@' in authority) return ""
+    val bareV6 = !authority.startsWith('[') && authority.count { it == ':' } > 1
+    val hostPort = if (bareV6) "[$authority]" else authority
+    if (hostPort.endsWith(':')) return ""
+    val path = rest.removePrefix(authority)
+    val host = "https://$hostPort$path".toHttpUrlOrNull()?.host ?: return ""
+    val port = hostPort.substringAfterLast(':', "").toIntOrNull()
+    val numeric = host.all { it.isDigit() || it == '.' }
+    val ip = if (numeric) host.split('.').mapNotNull { it.toIntOrNull() } else emptyList()
+    if (numeric && (ip.size != 4 || ip.any { it !in 0..255 })) return ""
+    val local = host == "localhost" || host.endsWith(".local") || host.endsWith(".lan") ||
+        (numeric && (ip[0] == 10 || ip[0] == 127 || (ip[0] == 192 && ip[1] == 168) ||
+            (ip[0] == 172 && ip[1] in 16..31))) ||
+        (':' in host && (host == "::1" || host.startsWith("fc") || host.startsWith("fd") || host.startsWith("fe80:")))
+    val scheme = when {
+        explicit.isNotEmpty() -> explicit
+        port == 443 || port == 8443 || port == 8920 || port == 5667 -> "https"
+        port == 80 || port == 8096 || port == 8097 || port == 5666 -> "http"
+        local -> "http"
+        fallbackScheme.equals("http", true) -> "http"
+        else -> "https"
+    }
+    return "$scheme://$hostPort$path"
 }
 
 data class MediaLibraryView(

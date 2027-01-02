@@ -2062,7 +2062,7 @@ private fun SettingsSubPage(
                                                     SourceAction("测试连通", {
                                                         testResults = testResults + (src.id to "测试中...")
                                                         scope.launch {
-                                                            val (ok, msg) = DanmakuEngine.testSource(src)
+                                                            val (ok, msg) = DanmakuEngine().use { it.testSource(src) }
                                                             testResults = testResults + (src.id to ((if (ok) "✓ " else "✗ ") + msg))
                                                         }
                                                     })
@@ -2520,7 +2520,7 @@ private fun DiagnosticsLabContent(
                     uri = uri.toString(),
                     displayName = name,
                     entryUri = uri.toString(),
-                    userAgent = userAgent.trim(),
+                    userAgent = com.prism.player.core.network.PrismUserAgent.resolve(userAgent),
                     authorization = authorization.trim(),
                     isLocalUri = true
                 )
@@ -2592,7 +2592,7 @@ private fun DiagnosticsLabContent(
                                     uri = trimmed,
                                     displayName = trimmed.substringAfterLast('/').substringBefore('?').ifBlank { trimmed },
                                     entryUri = trimmed,
-                                    userAgent = userAgent.trim(),
+                                    userAgent = com.prism.player.core.network.PrismUserAgent.resolve(userAgent),
                                     authorization = authorization.trim(),
                                     isLocalUri = false
                                 )

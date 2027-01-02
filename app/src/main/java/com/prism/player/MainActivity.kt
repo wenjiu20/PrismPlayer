@@ -175,8 +175,20 @@ class MainActivity : ComponentActivity() {
     var activePauseCallback: (() -> Unit)? = null
     var videoAspectRatio: Rational = Rational(16, 9)
 
+    lateinit var homeLaunch: com.prism.player.ui.screens.HomeLaunch
+        private set
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        homeLaunch = com.prism.player.ui.screens.HomeLaunch(savedInstanceState != null)
+        if (android.os.Build.VERSION.SDK_INT >= 31) {
+            splashScreen.setOnExitAnimationListener { splash ->
+                splash.remove()
+                homeLaunch.onSplashRemoved()
+            }
+        } else {
+            homeLaunch.onSplashRemoved()
+        }
         PrismDownloadManager.init(applicationContext)
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT),
@@ -1160,6 +1172,7 @@ private fun PrismApp(
                 ) { tab ->
                 when (tab) {
                     PrismTab.LIBRARY -> MediaLibraryScreen(
+                        homeLaunch = activity.homeLaunch,
                         onAmbientPaletteChanged = { globalAmbientPalette = it },
                         settings = settings,
                         capabilities = capabilities,

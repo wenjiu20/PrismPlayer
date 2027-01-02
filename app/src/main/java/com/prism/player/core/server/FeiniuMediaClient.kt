@@ -82,7 +82,8 @@ class FeiniuMediaClient(
     ): JSONObject? {
         if (server.accessToken.isBlank()) return null
         return executeApi(server.effectiveBaseUrl(), server.accessToken, endpoint, method, queryParams,
-            bodyJson, account = server.id, deviceId = ServerSessions.identity.id(server.id, server.username))
+            bodyJson, account = server.id, deviceId = ServerSessions.identity.id(server.id, server.username),
+            userAgent = com.prism.player.core.network.PrismUserAgent.forServer(server.customUserAgent, server.customHttpHeaders))
     }
 
     private fun executeApi(
@@ -94,8 +95,10 @@ class FeiniuMediaClient(
         bodyJson: String? = null,
         useProbeTimeout: Boolean = false,
         account: String? = null,
-        deviceId: String? = null
+        deviceId: String? = null,
+        userAgent: String = com.prism.player.core.network.PrismUserAgent.default
     ): JSONObject? {
+        if (baseUrl.isBlank()) return null
         val root = apiRoot(baseUrl)
         val ep = if (endpoint.startsWith("/")) endpoint else "/$endpoint"
         val apiPath = "/v/api/v1$ep"
@@ -127,7 +130,7 @@ class FeiniuMediaClient(
         }
         val reqBuilder = Request.Builder()
             .url(fullUrl)
-            .header("User-Agent", "PrismPlayer/Android")
+            .header("User-Agent", userAgent)
             .header("X-Trim-Client", CLIENT_HEADER)
             .header("X-Trim-Client-Version", CLIENT_VERSION)
             .header("authx", authx)
@@ -246,8 +249,8 @@ class FeiniuMediaClient(
             ?.takeIf { it.optInt("code", -1) == 0 }
             ?: executeApi(server, "/mdb/list", "GET")
                 ?.takeIf { it.optInt("code", -1) == 0 }
-            ?: return@withContext emptyList()
-        val arr = resp.optJSONArray("data") ?: return@withContext emptyList()
+            ?: error("飞牛媒体库获取失败")
+        val arr = resp.getJSONArray("data")
         val out = ArrayList<MediaLibraryView>(arr.length())
         for (i in 0 until arr.length()) {
             val o = arr.optJSONObject(i) ?: continue
@@ -275,9 +278,10 @@ class FeiniuMediaClient(
         out
     }
 
-    suspend fun fetchResumeItems(server: MediaServerConfig, limit: Int = 24): List<MediaItem> = withContext(Dispatchers.IO) {
+    suspend fun fetchResumeItems(server: MediaServerConfig, limit: Int = 24, strict: Boolean = false): List<MediaItem> = withContext(Dispatchers.IO) {
         val resp = executeApi(server, "/play/list", "GET")
-            ?.takeIf { it.optInt("code", -1) == 0 } ?: return@withContext emptyList()
+            ?.takeIf { it.optInt("code", -1) == 0 }
+            ?: if (strict) error("飞牛续播列表获取失败") else return@withContext emptyList()
         val arr = resp.optJSONArray("data") ?: return@withContext emptyList()
         val out = ArrayList<MediaItem>(minOf(arr.length(), limit))
         for (i in 0 until arr.length()) {
@@ -292,7 +296,8 @@ class FeiniuMediaClient(
         server: MediaServerConfig,
         parentId: String?,
         limit: Int = 40,
-        startIndex: Int = 0
+        startIndex: Int = 0,
+        strict: Boolean = false
     ): PagedMediaResult = withContext(Dispatchers.IO) {
         val pageSize = limit.coerceIn(1, 200)
         val page = (startIndex / pageSize) + 1
@@ -311,8 +316,9 @@ class FeiniuMediaClient(
             put("exclude_grouped_video", 1)
         }.toString()
         val resp = executeApi(server, "/item/list", "POST", bodyJson = body)
-            ?.takeIf { it.optInt("code", -1) == 0 } ?: return@withContext PagedMediaResult(emptyList(), 0)
-        val data = resp.optJSONObject("data") ?: return@withContext PagedMediaResult(emptyList(), 0)
+            ?.takeIf { it.optInt("code", -1) == 0 }
+        val data = resp?.optJSONObject("data")
+            ?: if (strict) error("飞牛书架获取失败") else return@withContext PagedMediaResult(emptyList(), 0)
         val arr = data.optJSONArray("list") ?: JSONArray()
         val total = data.optInt("total", arr.length())
         val out = ArrayList<MediaItem>(arr.length())
@@ -395,7 +401,7 @@ class FeiniuMediaClient(
             uri = streamUrl,
             displayName = displayTitle,
             entryUri = streamUrl,
-            userAgent = "PrismPlayer/Android",
+            userAgent = com.prism.player.core.network.PrismUserAgent.forServer(server.customUserAgent, server.customHttpHeaders),
             authorization = server.accessToken,
             serverId = server.id,
             serverName = server.displayName,
@@ -420,7 +426,7 @@ class FeiniuMediaClient(
             val body = JSONObject().put("item_guid", itemGuid).toString()
             val server = ServerSessions.repo.servers.value.singleOrNull {
                 it.protocol == ServerProtocol.FEINIU && it.accessToken == accessToken &&
-                    it.allLines().any { line -> apiRoot(line) == apiRoot(baseUrl) }
+                    it.allLines().any { line -> line.isNotEmpty() && apiRoot(line) == apiRoot(baseUrl) }
             } ?: return@withContext null
             executeApi(server, "/play/info", "POST", bodyJson = body)?.toString()
         }

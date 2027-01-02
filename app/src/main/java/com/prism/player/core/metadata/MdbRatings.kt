@@ -55,7 +55,7 @@ internal object MdbRatings {
             val req = Request.Builder()
                 .url(url)
                 .header("Accept", "application/json")
-                .header("User-Agent", "PrismPlayer/1.0")
+                .header("User-Agent", com.prism.player.core.network.PrismUserAgent.default)
                 .build()
             client.newCall(req).execute().use { resp ->
                 val body = resp.body?.string().orEmpty()
@@ -125,7 +125,7 @@ internal object MdbRatings {
                     val req = Request.Builder()
                         .url(url)
                         .header("Accept", "application/json")
-                        .header("User-Agent", "PrismPlayer/1.0")
+                        .header("User-Agent", com.prism.player.core.network.PrismUserAgent.default)
                         .build()
                     try {
                         client.newCall(req).execute().use { resp ->

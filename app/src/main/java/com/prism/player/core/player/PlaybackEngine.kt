@@ -2,13 +2,14 @@ package com.prism.player.core.player
 
 import android.content.Context
 import android.view.Surface
-import com.prism.player.core.network.PRISM_CORE_USER_AGENT
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import kotlinx.coroutines.flow.StateFlow
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-const val PRISM_DEFAULT_USER_AGENT = PRISM_CORE_USER_AGENT
+val PRISM_DEFAULT_USER_AGENT: String
+    get() = com.prism.player.core.network.PrismUserAgent.default
 
 data class SubtitleCue(
     val text: String = "",
@@ -206,8 +207,36 @@ data class MediaSource(
     val serverAccessToken: String? = null,
     val serverUserId: String? = null,
     val serverProtocol: String? = null,
-    val thumbnailUrl: String? = null
+    val thumbnailUrl: String? = null,
+    val allowNativeRedirects: Boolean = false
 )
+
+private val nativeVideoContainers = setOf("mp4", "mkv", "matroska", "mov", "webm", "m4v", "avi")
+private val specialContainers = setOf(
+    "iso", "bdmv", "bluray", "blu-ray", "dvd", "ifo", "mpls", "m3u", "m3u8", "hls", "mpd", "dash",
+    "ts", "m2ts", "mts", "mpegts", "mpegtsraw"
+)
+
+internal fun MediaSource.canOpenDirectlyInMpv(): Boolean {
+    if (!allowNativeRedirects || isLocalUri || isIsoHint || authorization.isNotBlank() ||
+        customHeaders.isNotEmpty() || (entryUri.isNotBlank() && uri != entryUri) ||
+        VideoTransformMath.isManifestUrl(uri) || VideoTransformMath.isManifestUrl(pathHint)
+    ) return false
+    val url = uri.toHttpUrlOrNull() ?: return false
+    if (url.username.isNotEmpty() || url.password.isNotEmpty()) return false
+    val host = url.host
+    if (host == "localhost" || host.startsWith("127.") || host == "::1") return false
+    val containers = containerHint.lowercase().split(',').map { it.trim() }.filter { it.isNotEmpty() }
+    if (containers.any { it in specialContainers }) return false
+    val paths = listOf(url.pathSegments.joinToString("/"), pathHint.substringBefore('?').substringBefore('#'))
+        .map { it.replace('\\', '/').lowercase() }
+    if (paths.any { "/bdmv/" in "/$it/" || "/video_ts/" in "/$it/" ||
+            it.substringAfterLast('.', "") in specialContainers }) return false
+    if (containers.any { it in nativeVideoContainers }) return true
+    // A .strm pointer by itself does not tell us whether it targets a file, disc or playlist.
+    return containers.all { it == "strm" } &&
+        paths.any { it.substringAfterLast('.', "") in nativeVideoContainers }
+}
 
 data class TrackInfo(
     val id: String,

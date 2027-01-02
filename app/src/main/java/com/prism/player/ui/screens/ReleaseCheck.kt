@@ -56,7 +56,7 @@ private val client by lazy {
 private fun latestRelease(accelerated: Boolean): Release {
     val prefix = if (accelerated) mirror else ""
     val request = Request.Builder().url(prefix + "https://api.github.com/repos/$repo/releases/latest")
-        .header("Accept", "application/vnd.github+json").header("User-Agent", "PrismPlayer-Android").build()
+        .header("Accept", "application/vnd.github+json").header("User-Agent", com.prism.player.core.network.PrismUserAgent.default).build()
     return client.newCall(request).execute().use { response ->
         check(response.isSuccessful)
         val json = JSONObject(checkNotNull(response.body).string())

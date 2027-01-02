@@ -1,6 +1,5 @@
 package com.prism.player.core.danmaku
 
-import android.content.Context
 import android.util.Log
 import com.prism.player.core.network.PRISM_CORE_USER_AGENT
 import com.prism.player.core.player.DanmakuSeriesBindingLogic
@@ -17,7 +16,6 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.File
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 
@@ -56,142 +54,46 @@ data class BoundDanmakuSeries(
     val animeTitle: String,
     val episodes: List<DanmakuEpisodeCandidate>,
     val isManual: Boolean,
-    val seasonNumber: Int? = null,
-    val updatedAtMs: Long = System.currentTimeMillis()
+    val seasonNumber: Int? = null
 )
 
-object DanmakuEngine {
+// One instance belongs to one PlayerScreen, including pauses, stops and episode changes.
+class DanmakuEngine : AutoCloseable {
+    companion object {
+        private const val MAX_MANUAL_ANIMES_PER_SOURCE = 80
+        private const val MAX_PARSED_EPISODES = 5000
+        private const val EPISODE_CACHE_TTL_MS = 15 * 60 * 1000L
+        private val http = OkHttpClient.Builder()
+            .connectTimeout(4000, TimeUnit.MILLISECONDS)
+            .readTimeout(12000, TimeUnit.MILLISECONDS)
+            .followRedirects(true)
+            .build()
+    }
+
     private val jsonType = "application/json; charset=utf-8".toMediaType()
-    private const val MAX_MANUAL_ANIMES_PER_SOURCE = 80
-    private const val MAX_PARSED_EPISODES = 5000
+    private val sessionLock = Any()
+    private var closed = false
+    private val seriesBindings = mutableMapOf<String, BoundDanmakuSeries>()
 
-    private val http = OkHttpClient.Builder()
-        .connectTimeout(4000, TimeUnit.MILLISECONDS)
-        .readTimeout(12000, TimeUnit.MILLISECONDS)
-        .followRedirects(true)
-        .build()
+    fun getBoundSeries(seriesKey: String?): BoundDanmakuSeries? =
+        synchronized(sessionLock) { seriesBindings[seriesKey] }
 
-    // 同剧集同源弹幕持久化记忆（内存 + JSON 文件，最多保留 120 部剧）
-    private val bindingLock = Any()
-    private var bindingsLoaded = false
-    private val seriesBindings = LinkedHashMap<String, BoundDanmakuSeries>(32, 0.75f, true)
-    private const val BINDINGS_FILE_NAME = "danmaku_series_bindings.json"
-    private const val MAX_BINDINGS = 120
-
-    private fun ensureBindingsLoadedLocked(context: Context?) {
-        if (bindingsLoaded || context == null) return
-        bindingsLoaded = true
-        runCatching {
-            val file = File(context.filesDir, BINDINGS_FILE_NAME)
-            if (!file.exists()) return
-            val root = JSONObject(file.readText(Charsets.UTF_8))
-            val keys = root.keys()
-            while (keys.hasNext()) {
-                val k = keys.next()
-                val o = root.optJSONObject(k) ?: continue
-                val srcUrl = o.optString("sourceUrl").trim()
-                if (srcUrl.isEmpty()) continue
-                val epsArr = o.optJSONArray("episodes")
-                val eps = buildList {
-                    if (epsArr != null) {
-                        for (i in 0 until epsArr.length()) {
-                            val eo = epsArr.optJSONObject(i) ?: continue
-                            val id = eo.optLong("episodeId", -1L)
-                            if (id > 0L) {
-                                add(
-                                    DanmakuEpisodeCandidate(
-                                        episodeId = id,
-                                        title = eo.optString("title", "第 ${i + 1} 集"),
-                                        commentCount = eo.optInt("commentCount", -1).takeIf { it >= 0 }
-                                    )
-                                )
-                            }
-                        }
-                    }
-                }
-                seriesBindings[k] = BoundDanmakuSeries(
-                    sourceName = o.optString("sourceName", srcUrl),
-                    sourceUrl = srcUrl,
-                    animeId = o.optLong("animeId", -1L),
-                    animeTitle = o.optString("animeTitle", ""),
-                    episodes = eps,
-                    isManual = o.optBoolean("isManual", false),
-                    seasonNumber = o.optInt("seasonNumber", -1).takeIf { it > 0 },
-                    updatedAtMs = o.optLong("updatedAtMs", 0L)
-                )
-            }
-        }.onFailure { err ->
-            Log.w("PrismHUD", "[DANMAKU-BIND] 读取绑定缓存失败: ${err.message}")
-        }
-    }
-
-    private fun persistBindingsLocked(context: Context?) {
-        if (context == null) return
-        runCatching {
-            while (seriesBindings.size > MAX_BINDINGS) {
-                val firstKey = seriesBindings.entries.firstOrNull()?.key ?: break
-                seriesBindings.remove(firstKey)
-            }
-            val root = JSONObject()
-            for ((k, b) in seriesBindings) {
-                val epsArr = JSONArray()
-                for (ep in b.episodes.take(MAX_PARSED_EPISODES)) {
-                    epsArr.put(
-                        JSONObject().apply {
-                            put("episodeId", ep.episodeId)
-                            put("title", ep.title)
-                            ep.commentCount?.let { put("commentCount", it) }
-                        }
-                    )
-                }
-                root.put(
-                    k,
-                    JSONObject().apply {
-                        put("sourceName", b.sourceName)
-                        put("sourceUrl", b.sourceUrl)
-                        put("animeId", b.animeId)
-                        put("animeTitle", b.animeTitle)
-                        put("isManual", b.isManual)
-                        b.seasonNumber?.let { put("seasonNumber", it) }
-                        put("updatedAtMs", b.updatedAtMs)
-                        put("episodes", epsArr)
-                    }
-                )
-            }
-            File(context.filesDir, BINDINGS_FILE_NAME).writeText(root.toString(), Charsets.UTF_8)
-        }.onFailure { err ->
-            Log.w("PrismHUD", "[DANMAKU-BIND] 写入绑定缓存失败: ${err.message}")
-        }
-    }
-
-    fun getBoundSeries(context: Context?, seriesKey: String?): BoundDanmakuSeries? {
-        if (seriesKey.isNullOrBlank()) return null
-        return synchronized(bindingLock) {
-            ensureBindingsLoadedLocked(context)
-            seriesBindings[seriesKey]
-        }
-    }
-
-    fun bindSeries(context: Context?, seriesKey: String?, binding: BoundDanmakuSeries) {
+    fun bindSeries(seriesKey: String?, binding: BoundDanmakuSeries) {
         if (seriesKey.isNullOrBlank() || binding.sourceUrl.isBlank()) return
-        synchronized(bindingLock) {
-            ensureBindingsLoadedLocked(context)
-            seriesBindings[seriesKey] = binding.copy(updatedAtMs = System.currentTimeMillis())
-            persistBindingsLocked(context)
+        synchronized(sessionLock) {
+            if (!closed) seriesBindings[seriesKey] = binding
         }
-        Log.i(
-            "PrismHUD",
-            "[DANMAKU-BIND] 已记忆同源 key=$seriesKey src=${binding.sourceName} anime=\"${binding.animeTitle}\" eps=${binding.episodes.size} manual=${binding.isManual}"
-        )
     }
 
-    fun clearBoundSeries(context: Context?, seriesKey: String?) {
-        if (seriesKey.isNullOrBlank()) return
-        synchronized(bindingLock) {
-            ensureBindingsLoadedLocked(context)
-            if (seriesBindings.remove(seriesKey) != null) {
-                persistBindingsLocked(context)
-            }
+    fun clearBoundSeries(seriesKey: String?) {
+        synchronized(sessionLock) { seriesBindings.remove(seriesKey) }
+    }
+
+    override fun close() {
+        synchronized(sessionLock) {
+            closed = true
+            seriesBindings.clear()
+            seriesEpisodeCache.clear()
         }
     }
 
@@ -259,13 +161,12 @@ object DanmakuEngine {
     }
 
     suspend fun fetchFromBoundSeries(
-        context: Context?,
         seriesKey: String,
         episodeNumber: Int?,
         seasonNumber: Int?,
         convertToSimplified: Boolean
     ): MultiDanmakuResult? = withContext(Dispatchers.IO) {
-        val bound = getBoundSeries(context, seriesKey) ?: return@withContext null
+        val bound = getBoundSeries(seriesKey) ?: return@withContext null
         if (seasonNumber != null && bound.seasonNumber != null && seasonNumber != bound.seasonNumber) {
             return@withContext null
         }
@@ -279,7 +180,7 @@ object DanmakuEngine {
             )
             if (refreshed.isNotEmpty()) {
                 activeBound = activeBound.copy(episodes = refreshed)
-                bindSeries(context, seriesKey, activeBound)
+                bindSeries(seriesKey, activeBound)
                 targetEp = pickEpisodeFromCandidates(refreshed, episodeNumber)
             }
         }
@@ -300,8 +201,9 @@ object DanmakuEngine {
 
     // 同一部剧连续切集时直接复用剧集列表缓存，避免每集重复搜索（15 分钟 TTL）
     private data class CachedEpisodes(val savedAtMs: Long, val episodes: List<Pair<Int?, Long>>)
-    private val seriesEpisodeCache = java.util.concurrent.ConcurrentHashMap<String, CachedEpisodes>()
-    private const val EPISODE_CACHE_TTL_MS = 15 * 60 * 1000L
+    private val seriesEpisodeCache = object : LinkedHashMap<String, CachedEpisodes>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedEpisodes>?): Boolean = size > 32
+    }
 
     private val CLEAN_BRACKETS = Regex("[\\[【(（][^\\]】)）]*[\\]】)）]")
     private val CLEAN_EXT = Regex("\\.(mkv|mp4|m4v|mov|ts|m2ts|iso|avi|webm|strm)$", RegexOption.IGNORE_CASE)
@@ -393,13 +295,11 @@ object DanmakuEngine {
         episodeNumber: Int?,
         convertToSimplified: Boolean = true,
         seasonNumber: Int? = null,
-        context: Context? = null,
         seriesKey: String? = null
     ): MultiDanmakuResult = withContext(Dispatchers.IO) {
         val resolvedSeason = seasonNumber?.takeIf { it > 0 } ?: extractSeasonNumberFromTitle(title)
         if (!seriesKey.isNullOrBlank()) {
             fetchFromBoundSeries(
-                context = context,
                 seriesKey = seriesKey,
                 episodeNumber = episodeNumber,
                 seasonNumber = resolvedSeason,
@@ -452,7 +352,7 @@ object DanmakuEngine {
                         if (next.idx == 0) {
                             jobs.forEach { it.cancel() }
                             if (!seriesKey.isNullOrBlank() && next.binding != null) {
-                                bindSeries(context, seriesKey, next.binding.copy(isManual = false, seasonNumber = resolvedSeason))
+                                bindSeries(seriesKey, next.binding.copy(isManual = false, seasonNumber = resolvedSeason))
                             }
                             return@coroutineScope MultiDanmakuResult(next.comments, "${next.src.name} · ${next.comments.size} 条", counts)
                         }
@@ -465,7 +365,7 @@ object DanmakuEngine {
                 jobs.forEach { it.cancel() }
                 if (winner != null) {
                     if (!seriesKey.isNullOrBlank() && winner.binding != null) {
-                        bindSeries(context, seriesKey, winner.binding.copy(isManual = false, seasonNumber = resolvedSeason))
+                        bindSeries(seriesKey, winner.binding.copy(isManual = false, seasonNumber = resolvedSeason))
                     }
                     MultiDanmakuResult(winner.comments, "${winner.src.name} · ${winner.comments.size} 条", counts)
                 } else {
@@ -479,26 +379,30 @@ object DanmakuEngine {
     }
 
     // Cancel the actual socket when a search is replaced or its panel closes.
-    private suspend fun searchBody(request: Request, limit: Long? = null): String? = suspendCancellableCoroutine { continuation ->
-        val call = http.newCall(request)
-        continuation.invokeOnCancellation { call.cancel() }
-        call.enqueue(object : okhttp3.Callback {
-            override fun onFailure(call: okhttp3.Call, e: java.io.IOException) {
-                continuation.resumeWithException(e)
-            }
+    private suspend fun <T> requestData(request: Request, read: (okhttp3.Response) -> T): T =
+        suspendCancellableCoroutine { continuation ->
+            val call = http.newCall(request)
+            continuation.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : okhttp3.Callback {
+                override fun onFailure(call: okhttp3.Call, e: java.io.IOException) {
+                    continuation.resumeWithException(e)
+                }
 
-            override fun onResponse(call: okhttp3.Call, response: okhttp3.Response) {
-                val body = runCatching { response.use {
-                    when {
-                        !it.isSuccessful -> null
-                        limit != null -> it.peekBody(limit).string()
-                        else -> it.body?.string()
-                    }
-                } }
-                continuation.resumeWith(body)
+                override fun onResponse(call: okhttp3.Call, response: okhttp3.Response) {
+                    continuation.resumeWith(runCatching { response.use(read) })
+                }
+            })
+        }
+
+    private suspend fun searchBody(request: Request, limit: Long? = null, reportHttpError: Boolean = false): String? =
+        requestData(request) {
+            when {
+                !it.isSuccessful && reportHttpError -> throw java.io.IOException("HTTP ${it.code}")
+                !it.isSuccessful -> null
+                limit != null -> it.peekBody(limit).string()
+                else -> it.body?.string()
             }
-        })
-    }
+        }
 
     /** 并发检索，先完成的来源立即显示，不等待慢源。 */
     fun searchManualCandidates(
@@ -616,28 +520,26 @@ object DanmakuEngine {
                 .header("User-Agent", PRISM_CORE_USER_AGENT)
                 .get()
                 .build()
-            http.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) {
-                    return@withContext emptyList<DanmakuItem>() to "弹幕拉取失败 (HTTP ${resp.code})"
+            val body = searchBody(req, reportHttpError = true)
+            val comments = JSONObject(body.orEmpty()).optJSONArray("comments")
+                ?: return@withContext emptyList<DanmakuItem>() to "无弹幕内容"
+            val parsed = buildList {
+                for (i in 0 until comments.length()) {
+                    if (i % 256 == 0) coroutineContext.ensureActive()
+                    val o = comments.optJSONObject(i) ?: continue
+                    val p = o.optString("p").split(',')
+                    val rawM = o.optString("m")
+                    if (p.isEmpty() || rawM.isBlank()) continue
+                    val m = if (convertToSimplified) TraditionalToSimplified.convert(rawM) else rawM
+                    val timeMs = ((p.getOrNull(0)?.toDoubleOrNull() ?: 0.0) * 1000.0).toLong()
+                    val mode = p.getOrNull(1)?.toIntOrNull() ?: 1
+                    val colorInt = p.getOrNull(2)?.toIntOrNull() ?: 0xFFFFFF
+                    add(DanmakuItem(timeMs, m, colorInt, mode))
                 }
-                val comments = JSONObject(resp.body?.string().orEmpty()).optJSONArray("comments")
-                    ?: return@withContext emptyList<DanmakuItem>() to "无弹幕内容"
-                val parsed = buildList {
-                    for (i in 0 until comments.length()) {
-                        val o = comments.optJSONObject(i) ?: continue
-                        val p = o.optString("p").split(',')
-                        val rawM = o.optString("m")
-                        if (p.isEmpty() || rawM.isBlank()) continue
-                        val m = if (convertToSimplified) TraditionalToSimplified.convert(rawM) else rawM
-                        val timeMs = ((p.getOrNull(0)?.toDoubleOrNull() ?: 0.0) * 1000.0).toLong()
-                        val mode = p.getOrNull(1)?.toIntOrNull() ?: 1
-                        val colorInt = p.getOrNull(2)?.toIntOrNull() ?: 0xFFFFFF
-                        add(DanmakuItem(timeMs, m, colorInt, mode))
-                    }
-                }.sortedBy { it.timeMs }
-                parsed to "已加载 ${parsed.size} 条弹幕"
-            }
+            }.sortedBy { it.timeMs }
+            parsed to "已加载 ${parsed.size} 条弹幕"
         }.getOrElse {
+            if (it is kotlinx.coroutines.CancellationException) throw it
             emptyList<DanmakuItem>() to "弹幕请求异常: ${it.message}"
         }
     }
@@ -650,27 +552,23 @@ object DanmakuEngine {
             return@withContext (false to "地址需以 http(s):// 开头")
         }
         val start = System.currentTimeMillis()
+        suspend fun probe(url: String): Int {
+            val request = Request.Builder().url(url).header("User-Agent", PRISM_CORE_USER_AGENT).build()
+            return requestData(request) { it.code }
+        }
         runCatching {
-            val req = Request.Builder().url("$base/api/v2/search/episodes?anime=test").get().build()
-            http.newCall(req).execute().use { resp ->
-                val code = resp.code
-                resp.body?.close()
-                if (code in 200..299) 0 else {
-                    val req2 = Request.Builder().url(base).get().build()
-                    http.newCall(req2).execute().use { resp2 ->
-                        val c = resp2.code
-                        resp2.body?.close()
-                        if (c in 200..399) 0 else c
-                    }
-                }
-            }
+            if (probe("$base/api/v2/search/episodes?anime=test") in 200..299) 0
+            else probe(base).takeUnless { it in 200..399 } ?: 0
         }.fold(
             onSuccess = { errCode ->
                 val ms = System.currentTimeMillis() - start
                 if (errCode == 0) true to "连通 · ${ms}ms（兼容弹弹Play API）"
                 else false to "不可用 HTTP $errCode · ${ms}ms"
             },
-            onFailure = { err -> false to "连接失败: ${err.javaClass.simpleName}: ${err.message?.take(36)}" }
+            onFailure = { err ->
+                if (err is kotlinx.coroutines.CancellationException) throw err
+                false to "连接失败: ${err.javaClass.simpleName}: ${err.message?.take(36)}"
+            }
         )
     }
 
@@ -718,7 +616,10 @@ object DanmakuEngine {
 
         val cacheKey = "$base|$cleaned|S${targetSeason ?: 1}"
         val nowMs = android.os.SystemClock.elapsedRealtime()
-        val cachedEps = seriesEpisodeCache[cacheKey]?.takeIf { nowMs - it.savedAtMs < EPISODE_CACHE_TTL_MS }?.episodes
+        val cachedEps = synchronized(sessionLock) {
+            seriesEpisodeCache.entries.removeAll { nowMs - it.value.savedAtMs >= EPISODE_CACHE_TTL_MS }
+            seriesEpisodeCache[cacheKey]?.episodes
+        }
         if (cachedEps != null && cachedEps.isNotEmpty()) {
             val hitId = if (episodeNumber != null && episodeNumber > 0) {
                 cachedEps.firstOrNull { it.first == episodeNumber }?.second
@@ -836,7 +737,9 @@ object DanmakuEngine {
 
             val parsedList = candidates.map { extractEpisodeNumberFromTitle(it.title) to it.episodeId }
             if (parsedList.isNotEmpty()) {
-                seriesEpisodeCache[cacheKey] = CachedEpisodes(android.os.SystemClock.elapsedRealtime(), parsedList)
+                synchronized(sessionLock) {
+                    if (!closed) seriesEpisodeCache[cacheKey] = CachedEpisodes(android.os.SystemClock.elapsedRealtime(), parsedList)
+                }
             }
             Log.i(
                 "PrismHUD",

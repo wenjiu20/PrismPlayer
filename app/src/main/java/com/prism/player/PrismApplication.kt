@@ -19,8 +19,13 @@ import java.util.concurrent.TimeUnit
 class PrismApplication : Application(), ImageLoaderFactory {
     override fun onCreate() {
         super.onCreate()
+        com.prism.player.core.network.PrismUserAgent.init()
         ServerSessions.init(this)
         PrismDiagLog.init(this)
+        // Old versions persisted episode matches. Never load or recreate that file.
+        java.util.concurrent.ForkJoinPool.commonPool().execute {
+            deleteFile("danmaku_series_bindings.json")
+        }
     }
 
     override fun newImageLoader(): ImageLoader {
@@ -28,7 +33,7 @@ class PrismApplication : Application(), ImageLoaderFactory {
         val limitMb = prefs.settings.value.imageCacheLimitMb.coerceIn(200, 300)
         return ImageLoader.Builder(this)
             .okHttpClient {
-                okhttp3.OkHttpClient.Builder()
+                com.prism.player.core.network.PrismHttp.builder()
                     .connectTimeout(15, TimeUnit.SECONDS)
                     .readTimeout(25, TimeUnit.SECONDS)
                     .retryOnConnectionFailure(true)
@@ -36,16 +41,19 @@ class PrismApplication : Application(), ImageLoaderFactory {
                         val req = chain.request()
                         val path = req.url.encodedPath
                         val account = if (path.contains("/api/v1/sys/img/")) ServerSessions.imageAccount(req.url) else null
+                        val baseReq = if (req.header("User-Agent").isNullOrBlank()) {
+                            req.newBuilder().header("User-Agent", com.prism.player.core.network.PrismUserAgent.default).build()
+                        } else req
                         val finalReq = if (account != null) {
                             val auth = runCatching { com.prism.player.core.server.FeiniuMediaClient.computeAuthx(path, "") }
                                 .getOrElse { throw java.io.IOException("飞牛签名不可用", it) }
-                            req.newBuilder()
+                            baseReq.newBuilder()
                                 .header("X-Trim-Client", "web")
                                 .header("X-Trim-Client-Version", "631")
                                 .header("X-Trim-Device-Id", ServerSessions.identity.id(account.id, account.username))
                                 .header("authx", auth)
                                 .header("Authorization", account.accessToken).build()
-                        } else req
+                        } else baseReq
                         fun fetchVerified(request: okhttp3.Request): Pair<okhttp3.Response, Boolean> {
                             val resp = chain.proceed(request)
                             if (!resp.isSuccessful) return resp to true

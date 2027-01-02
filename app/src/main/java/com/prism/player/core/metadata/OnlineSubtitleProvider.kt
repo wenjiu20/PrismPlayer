@@ -114,7 +114,7 @@ object OnlineSubtitleProvider {
             val req = Request.Builder()
                 .url("https://api.opensubtitles.com/api/v1/subtitles?$params")
                 .header("Api-Key", apiKey)
-                .header("User-Agent", "PrismPlayer v0.12.0")
+                .header("User-Agent", com.prism.player.core.network.PrismUserAgent.default)
                 .get()
                 .build()
             http.newCall(req).execute().use { resp ->

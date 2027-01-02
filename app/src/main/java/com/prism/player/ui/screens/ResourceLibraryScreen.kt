@@ -479,7 +479,7 @@ fun ResourceLibraryScreen(
                         responseMs > 250 -> PrismColors.Warning
                         else -> Color(0xFF94A3B8)
                     }
-                    val lineCount = s.allLines().size
+                    val lineCount = s.allLines().count { it.isNotEmpty() }
                     AmbientServerCard(
                         backdrop = resBgBackdrop,
                         server = s,
@@ -500,7 +500,7 @@ fun ResourceLibraryScreen(
                         },
                         onSwitchNextLine = {
                             onSwitchNextLine(s)
-                            val nextIdx = ((s.activeLineIndex + 1) % s.allLines().size) + 1
+                            val nextIdx = (s.nextValidLineIndex() ?: s.activeLineIndex) + 1
                             Toast.makeText(context, "已切换至线路 $nextIdx", Toast.LENGTH_SHORT).show()
                         },
                         onPin = {
@@ -793,7 +793,7 @@ fun ResourceLibraryScreen(
                                                 name,
                                                 username,
                                                 password,
-                                                backups.map { it.trim().trimEnd('/') }.filter { it.isNotBlank() }.distinct(),
+                                                backups.map { it.trim() }.filter { it.isNotBlank() }.distinct(),
                                                 auto,
                                                 remark,
                                                 newIcon
@@ -849,7 +849,7 @@ internal fun ServerEditorSubPage(
     var editName by remember(server.id) { mutableStateOf(server.name) }
     var iconUrl by remember(server.id) { mutableStateOf(server.serverIcon) }
     var editProtocol by remember(server.id) { mutableStateOf(server.protocol) }
-    val address = remember(server.id) { ServerAddress(server.baseUrl) }
+    val address = remember(server.id) { ServerAddress(com.prism.player.core.server.normalizeServerBaseUrl(server.baseUrl)) }
     val primaryUrl = address.url
     var remark by remember(server.id) { mutableStateOf(server.remark) }
     var username by remember(server.id) { mutableStateOf(server.username) }
@@ -878,7 +878,12 @@ internal fun ServerEditorSubPage(
         if (url.isNotBlank()) {
             lineTestStatus = lineTestStatus + (idx to "测速中...")
             scope.launch {
-                val res = onTestLine(url.trim(), editProtocol)
+                val normalized = com.prism.player.core.server.normalizeServerBaseUrl(url, primaryUrl.substringBefore("://"))
+                if (normalized.isBlank()) {
+                    lineTestStatus = lineTestStatus + (idx to "✗ 线路地址无效")
+                    return@launch
+                }
+                val res = onTestLine(normalized, editProtocol)
                 val msg = res.fold(
                     onSuccess = { ms -> "✓ ${ms}ms" },
                     onFailure = { err -> "✗ ${err.message?.take(24) ?: "失败"}" }
@@ -1161,7 +1166,12 @@ internal fun ServerEditorSubPage(
                                                 tint = PrismColors.Danger.copy(alpha = 0.8f),
                                                 modifier = Modifier.size(18.dp).clickable {
                                                     backupUrls.removeAt(idx)
-                                                    if (activeLineIndex >= backupUrls.size + 1) activeLineIndex = 0
+                                                    activeLineIndex = when {
+                                                        activeLineIndex == lineIdx -> 0
+                                                        activeLineIndex > lineIdx -> activeLineIndex - 1
+                                                        else -> activeLineIndex
+                                                    }
+                                                    lineTestStatus = emptyMap()
                                                 }
                                             )
                                         }
@@ -1388,15 +1398,24 @@ internal fun ServerEditorSubPage(
                             else (if (isDark) Color.White.copy(alpha = 0.35f) else Color(0xFF18181B).copy(alpha = 0.38f))
                         )
                         .clickable(enabled = canSave) {
-                            val cleanBackups = backupUrls.map { it.trim().trimEnd('/') }.filter { it.isNotBlank() }
-                            val totalLines = 1 + cleanBackups.size
-                            val safeLineIdx = activeLineIndex.coerceIn(0, (totalLines - 1).coerceAtLeast(0))
+                            val normalizedPrimary = com.prism.player.core.server.normalizeServerBaseUrl(primaryUrl)
+                            val primaryScheme = if (normalizedPrimary.startsWith("http://", ignoreCase = true)) "http" else "https"
+                            val cleanBackups = backupUrls.map {
+                                com.prism.player.core.server.normalizeServerBaseUrl(it, fallbackScheme = primaryScheme)
+                            }
+                            val invalid = cleanBackups.indexOfFirst { it.isEmpty() }
+                            if (normalizedPrimary.isEmpty() || invalid >= 0) {
+                                val label = if (normalizedPrimary.isEmpty()) "主线路" else "备用线路 ${invalid + 1}"
+                                Toast.makeText(context, "$label 地址无效，请检查协议、主机和端口", Toast.LENGTH_LONG).show()
+                                return@clickable
+                            }
+                            val safeLineIdx = activeLineIndex.coerceIn(0, cleanBackups.size)
                             val updated = server.copy(
                                     remark = remark.trim(), username = username.trim(),
                                     name = editName.trim().ifBlank { server.name },
                                     serverIcon = iconUrl,
                                     protocol = editProtocol,
-                                    baseUrl = primaryUrl.trim().trimEnd('/'),
+                                    baseUrl = normalizedPrimary,
                                     backupUrls = cleanBackups, autoFailover = auto,
                                     activeLineIndex = safeLineIdx,
                                     strmRewriteEnabled = strmEnabled,
@@ -1408,7 +1427,7 @@ internal fun ServerEditorSubPage(
                                     follow302 = follow302
                                 )
                             val verify = server.accessToken.isBlank() || password.isNotEmpty() || updated.username != server.username ||
-                                updated.protocol != server.protocol || updated.baseUrl != ServerAddress(server.baseUrl).url
+                                updated.protocol != server.protocol || updated.baseUrl != ServerAddress(com.prism.player.core.server.normalizeServerBaseUrl(server.baseUrl)).url
                             if (!verify) onSave(updated, false) else {
                                 saving = true
                                 scope.launch {
@@ -1612,40 +1631,56 @@ private fun AmbientServerCard(
     }
 }
 
-private class ServerAddress(initial: String) {
+internal class ServerAddress(initial: String) {
     var host by mutableStateOf("")
     var path by mutableStateOf("")
     var port by mutableStateOf("")
-    var secure by mutableStateOf(true)
+    private var explicitHttps by mutableStateOf<Boolean?>(null)
+    private var manualScheme = false
+    private val authority: String get() {
+        val name = if (!host.startsWith('[') && host.count { it == ':' } > 1) "[$host]" else host
+        return if (port.isEmpty()) name else "$name:$port"
+    }
+    var secure: Boolean
+        get() = explicitHttps ?: !com.prism.player.core.server.normalizeServerBaseUrl(authority).startsWith("http://")
+        set(value) {
+            manualScheme = true
+            explicitHttps = value
+        }
+
     init { accept(initial) }
 
     fun accept(value: String) {
         val input = value.trim()
-        if (input.isEmpty() || (!input.contains('/') && !input.contains(':'))) {
+        if (input.isEmpty() || ('/' !in input && ':' !in input)) {
             host = input
             return
         }
-        val explicit = input.contains("://")
-        val parsed = (if (explicit) input else (if (secure) "https://" else "http://") + input).toHttpUrlOrNull()
-        if (parsed == null || parsed.username.isNotBlank() || parsed.password.isNotBlank() ||
-            parsed.query != null || parsed.fragment != null) {
+        val parsed = com.prism.player.core.server.normalizeServerBaseUrl(input).toHttpUrlOrNull()
+        if (parsed == null) {
             host = input
             return
         }
-        secure = parsed.isHttps
+        if ("://" in input) {
+            explicitHttps = parsed.isHttps
+            manualScheme = false
+        } else if (!manualScheme) {
+            explicitHttps = null
+        }
         host = if (':' in parsed.host) "[${parsed.host}]" else parsed.host
-        port = parsed.port.toString()
+        val original = input.substringAfter("://").substringBefore('/')
+        val hasPort = if ('[' in original) "]:" in original else original.count { it == ':' } == 1
+        port = if (hasPort) parsed.port.toString() else ""
         path = parsed.encodedPath.trim('/')
     }
 
     val url: String get() {
-        if (host.isBlank() || host.any { it in "/@?#" || it.isWhitespace() } ||
+        if (host.isBlank() || host.any { it in "/@?#\\" || it.isWhitespace() } ||
             (port.isNotEmpty() && (port.toIntOrNull() ?: 0) !in 1..65535) ||
-            path.any { it == '?' || it == '#' }) return ""
+            path.any { it in "?#\\" }) return ""
         val scheme = if (secure) "https" else "http"
-        val suffix = if (port.isEmpty()) "" else ":$port"
-        val parsed = "$scheme://$host$suffix/${path.trim().trim('/')}".toHttpUrlOrNull() ?: return ""
-        if (parsed.host != host.trim('[', ']').lowercase() && !host.startsWith("[")) return ""
+        val raw = "$scheme://$authority/${path.trim().trim('/')}"
+        val parsed = com.prism.player.core.server.normalizeServerBaseUrl(raw).toHttpUrlOrNull() ?: return ""
         return parsed.toString().trimEnd('/')
     }
 }

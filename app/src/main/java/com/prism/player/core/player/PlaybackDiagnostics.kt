@@ -3,7 +3,7 @@ package com.prism.player.core.player
 import android.os.Build
 import com.prism.player.core.network.CrossOriginAuthStrippingInterceptor
 import com.prism.player.core.network.EntryOriginTag
-import com.prism.player.core.network.PRISM_CORE_USER_AGENT
+import com.prism.player.core.network.PrismUserAgent
 import com.prism.player.core.network.redactSensitiveUrl
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -42,7 +42,7 @@ object PlaybackDiagnostics {
         val rawUrl = source?.uri.orEmpty()
         val redacted = if (rawUrl.isNotBlank()) redactUrl(rawUrl) else "(无片源 URL)"
         val httpSummary = if (rawUrl.startsWith("http://") || rawUrl.startsWith("https://")) {
-            probeRedirects(rawUrl)
+            probeRedirects(rawUrl, PrismUserAgent.resolve(source?.userAgent))
         } else if (rawUrl.isNotBlank()) {
             "本地或非 HTTP 片源 (跳过网络探测)"
         } else {
@@ -102,7 +102,7 @@ object PlaybackDiagnostics {
         )
     }
 
-    private fun probeRedirects(startUrl: String): String {
+    private fun probeRedirects(startUrl: String, userAgent: String): String {
         val hops = mutableListOf<String>()
         var current = startUrl
         runCatching {
@@ -111,7 +111,7 @@ object PlaybackDiagnostics {
                     .url(current)
                     .tag(EntryOriginTag::class.java, EntryOriginTag(startUrl))
                     .header("Range", "bytes=0-0")
-                    .header("User-Agent", PRISM_CORE_USER_AGENT)
+                    .header("User-Agent", userAgent)
                     .get()
                     .build()
                 probeClient.newCall(req).execute().use { resp ->

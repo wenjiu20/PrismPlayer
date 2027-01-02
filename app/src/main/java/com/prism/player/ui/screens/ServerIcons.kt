@@ -38,7 +38,6 @@ import com.prism.player.ui.theme.LocalIsDarkTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
-import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
 import java.io.File
@@ -57,7 +56,14 @@ private val catalogs = linkedMapOf(
     "RebornQ" to "RebornQ/Emby-icon-collection/HEAD/Softlyx/Fileball/YUAN/tubiao.json"
 )
 private val iconClient by lazy {
-    OkHttpClient.Builder()
+    com.prism.player.core.network.PrismHttp.builder()
+        .addInterceptor { chain ->
+            val req = chain.request()
+            val next = if (req.header("User-Agent").isNullOrBlank()) {
+                req.newBuilder().header("User-Agent", com.prism.player.core.network.PrismUserAgent.default).build()
+            } else req
+            chain.proceed(next)
+        }
         .connectTimeout(7, TimeUnit.SECONDS)
         .readTimeout(10, TimeUnit.SECONDS)
         .callTimeout(12, TimeUnit.SECONDS)

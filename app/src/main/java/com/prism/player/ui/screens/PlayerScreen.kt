@@ -836,9 +836,14 @@ fun PlayerScreen(
     var dmBlockFilterExpanded by remember { mutableStateOf(false) }
     var qualityFilter by remember { mutableStateOf("全部") }
 
+    // Only leaving the player ends this session. Playback state changes do not.
+    val danmakuEngine = remember { DanmakuEngine() }
+    DisposableEffect(danmakuEngine) {
+        onDispose { danmakuEngine.close() }
+    }
     // 弹幕手动搜索
     var dmSearchKeyword by remember(stableContentKey) {
-        mutableStateOf(DanmakuEngine.cleanTitleForDanmaku(logicalSource?.displayName.orEmpty()))
+        mutableStateOf(danmakuEngine.cleanTitleForDanmaku(logicalSource?.displayName.orEmpty()))
     }
     var episodeFilter by remember(stableContentKey) {
         mutableStateOf(logicalSource?.episodeNumber?.toString().orEmpty())
@@ -877,7 +882,7 @@ fun PlayerScreen(
     // 在线字幕搜索
     var subSearchVisible by remember { mutableStateOf(false) }
     var subSearchQuery by remember(stableContentKey) {
-        mutableStateOf(DanmakuEngine.cleanTitleForDanmaku(logicalSource?.displayName.orEmpty()))
+        mutableStateOf(danmakuEngine.cleanTitleForDanmaku(logicalSource?.displayName.orEmpty()))
     }
     var subSearching by remember { mutableStateOf(false) }
     var subResults by remember { mutableStateOf<List<OnlineSubtitleResult>>(emptyList()) }
@@ -987,31 +992,20 @@ fun PlayerScreen(
         }
     }
 
-    // 按源优先级匹配（以 stableContentKey 为键并维护会话内轻量 LRU 缓存 + 同剧集同源持久化记忆）
+    // 正文仅由当前集持有，切集或离开播放器时释放，同源匹配仅在本次播放页内有效。
     var danmakuItems by remember(stableContentKey) { mutableStateOf<List<DanmakuItem>>(emptyList()) }
     var danmakuStatus by remember(stableContentKey) { mutableStateOf("未启用") }
     val danmakuSeriesKey = remember(logicalSource?.serverId, logicalSource?.seriesId, logicalSource?.mediaItemId, logicalSource?.entryUri) {
         PlaybackContentIdentityLogic.seriesScopeKey(logicalSource)
     }
-    val sessionDanmakuCache = remember {
-        object : LinkedHashMap<String, Triple<List<DanmakuItem>, String, String?>>(8, 0.75f, true) {
-            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Triple<List<DanmakuItem>, String, String?>>?): Boolean =
-                size > 8
-        }
-    }
     val enabledDanmakuSources = settings.effectiveDanmakuSources()
-    val danmakuCacheKey = stableContentKey?.let { key ->
-        "$key|${enabledDanmakuSources.joinToString(",") { it.url }}|${settings.danmakuConvertToSimplified}"
-    }
     fun bindAnimeEpisode(anime: DanmakuAnimeCandidate, ep: DanmakuEpisodeCandidate) {
         stopSearch()
         dmLoadJob?.cancel()
         val reqContentKey = stableContentKey
-        val reqCacheKey = danmakuCacheKey
         val srcSeason = logicalSource?.seasonNumber?.takeIf { it > 0 }
         if (!danmakuSeriesKey.isNullOrBlank()) {
-            DanmakuEngine.bindSeries(
-                context = context,
+            danmakuEngine.bindSeries(
                 seriesKey = danmakuSeriesKey,
                 binding = BoundDanmakuSeries(
                     sourceName = anime.sourceName,
@@ -1026,9 +1020,9 @@ fun PlayerScreen(
         }
         dmLoadJob = scope.launch {
             danmakuStatus = "正在拉取 ${ep.title}…"
-            val (list, msg) = DanmakuEngine.fetchCommentsByEpisodeId(anime.sourceUrl, ep.episodeId, settings.danmakuConvertToSimplified)
+            val (list, msg) = danmakuEngine.fetchCommentsByEpisodeId(anime.sourceUrl, ep.episodeId, settings.danmakuConvertToSimplified)
             if (reqContentKey != stableContentKey) return@launch
-            val displayMsg = if (list.isNotEmpty()) "${anime.sourceName} · ${ep.title} · ${list.size} 条（已记忆同源）" else msg
+            val displayMsg = if (list.isNotEmpty()) "${anime.sourceName} · ${ep.title} · ${list.size} 条（本次播放同源）" else msg
             danmakuStatus = displayMsg
             if (list.isNotEmpty()) {
                 val key = "${anime.sourceUrl}|${ep.episodeId}"
@@ -1036,9 +1030,6 @@ fun PlayerScreen(
                 activeManualEpKey = key
                 danmakuItems = list
                 showDanmaku = true
-                if (reqCacheKey != null) {
-                    sessionDanmakuCache[reqCacheKey] = Triple(list, displayMsg, key)
-                }
             }
             Toast.makeText(context, displayMsg, Toast.LENGTH_SHORT).show()
         }
@@ -1047,8 +1038,7 @@ fun PlayerScreen(
         val src = logicalSource
         if (src != null) {
             if (clearSeriesBinding) {
-                DanmakuEngine.clearBoundSeries(context, danmakuSeriesKey)
-                danmakuCacheKey?.let { sessionDanmakuCache.remove(it) }
+                danmakuEngine.clearBoundSeries(danmakuSeriesKey)
             }
             if (enabledDanmakuSources.isEmpty()) {
                 dmLoadJob?.cancel()
@@ -1058,30 +1048,25 @@ fun PlayerScreen(
                 dmLoadJob?.cancel()
                 activeManualEpKey = null
                 val reqContentKey = stableContentKey
-                val reqCacheKey = danmakuCacheKey
                 val reqSeriesKey = danmakuSeriesKey
                 dmLoadJob = scope.launch {
-                    danmakuStatus = if (!clearSeriesBinding && DanmakuEngine.getBoundSeries(context, reqSeriesKey) != null) {
+                    danmakuStatus = if (!clearSeriesBinding && danmakuEngine.getBoundSeries(reqSeriesKey) != null) {
                         "正在匹配同源弹幕…"
                     } else {
                         "正在并行匹配 ${enabledDanmakuSources.size} 个弹幕源..."
                     }
                     val epItem = playlist.firstOrNull { it.episodeNumber == src.episodeNumber && (src.seasonNumber == null || it.seasonNumber == src.seasonNumber) }
-                    val result = DanmakuEngine.fetchFromSources(
+                    val result = danmakuEngine.fetchFromSources(
                         sources = enabledDanmakuSources,
                         title = epItem?.seriesName?.takeIf { it.isNotBlank() } ?: src.displayName,
                         episodeNumber = epItem?.episodeNumber ?: src.episodeNumber,
                         convertToSimplified = settings.danmakuConvertToSimplified,
                         seasonNumber = epItem?.seasonNumber ?: src.seasonNumber,
-                        context = context,
                         seriesKey = reqSeriesKey
                     )
                     if (reqContentKey != stableContentKey) return@launch
                     danmakuItems = result.comments
                     danmakuStatus = result.summary
-                    if (reqCacheKey != null && result.comments.isNotEmpty()) {
-                        sessionDanmakuCache[reqCacheKey] = Triple(result.comments, result.summary, null)
-                    }
                 }
             }
         }
@@ -1089,13 +1074,6 @@ fun PlayerScreen(
     LaunchedEffect(stableContentKey, showDanmaku, settings.danmakuSources, settings.danmakuApiUrl, settings.danmakuConvertToSimplified) {
         if (!showDanmaku || stableContentKey == null) return@LaunchedEffect
         if (danmakuItems.isNotEmpty()) return@LaunchedEffect
-        val cached = danmakuCacheKey?.let { sessionDanmakuCache[it] }
-        if (cached != null) {
-            danmakuItems = cached.first
-            danmakuStatus = cached.second
-            activeManualEpKey = cached.third
-            return@LaunchedEffect
-        }
         if (activeManualEpKey == null) {
             loadDanmakuForCurrent(clearSeriesBinding = false)
         }
@@ -3135,7 +3113,7 @@ fun PlayerScreen(
                                                             val keyword = dmSearchKeyword
                                                             dmSearching = true
                                                             dmSearchJob = scope.launch {
-                                                                DanmakuEngine.searchManualCandidates(enabledDanmakuSources, keyword).collect { batch ->
+                                                                danmakuEngine.searchManualCandidates(enabledDanmakuSources, keyword).collect { batch ->
                                                                     dmFinished++
                                                                     if (batch.isNotEmpty()) {
                                                                         dmCandidates = (dmCandidates + batch).distinctBy { Triple(it.sourceUrl, it.animeId, it.animeTitle) }
@@ -3159,12 +3137,12 @@ fun PlayerScreen(
 
                                     val targetEpFilter = episodeFilter.toIntOrNull()
                                     val sortedDmCandidates = remember(dmCandidates, targetEpFilter, dmSearchKeyword) {
-                                        val normKw = DanmakuEngine.normalizeAnimeTitleForMatch(dmSearchKeyword)
-                                        val kwWantsSpecial = DanmakuEngine.isSpecialOrMovieTitle(dmSearchKeyword)
+                                        val normKw = danmakuEngine.normalizeAnimeTitleForMatch(dmSearchKeyword)
+                                        val kwWantsSpecial = danmakuEngine.isSpecialOrMovieTitle(dmSearchKeyword)
                                         dmCandidates.sortedBy { anime ->
                                             val hasTargetEp = targetEpFilter == null || anime.episodes.anyIndexedOrMatch(targetEpFilter)
                                             val matchPenalty = if (hasTargetEp) 0 else 10_000
-                                            val normAt = DanmakuEngine.normalizeAnimeTitleForMatch(anime.animeTitle)
+                                            val normAt = danmakuEngine.normalizeAnimeTitleForMatch(anime.animeTitle)
                                             val titlePenalty = when {
                                                 normKw.isBlank() -> 0
                                                 normAt.equals(normKw, ignoreCase = true) -> -200
@@ -3172,7 +3150,7 @@ fun PlayerScreen(
                                                 normAt.contains(normKw, ignoreCase = true) -> 100 + normAt.length
                                                 else -> 500 + normAt.length
                                             }
-                                            val specialPenalty = if ((targetEpFilter ?: 0) > 1 && !kwWantsSpecial && DanmakuEngine.isSpecialOrMovieTitle(anime.animeTitle, anime.typeDescription)) 300 else 0
+                                            val specialPenalty = if ((targetEpFilter ?: 0) > 1 && !kwWantsSpecial && danmakuEngine.isSpecialOrMovieTitle(anime.animeTitle, anime.typeDescription)) 300 else 0
                                             val epCountBonus = if ((targetEpFilter ?: 0) > 1) -anime.episodes.size.coerceAtMost(500) / 10 else 0
                                             matchPenalty + titlePenalty + specialPenalty + epCountBonus
                                         }
@@ -3213,7 +3191,7 @@ fun PlayerScreen(
                                                         matches.take(4).forEach { ep ->
                                                             val k = "${anime.sourceUrl}|${ep.episodeId}"
                                                             if (ep.commentCount == null && k !in dmEpCounts) {
-                                                                DanmakuEngine.fetchCount(anime.sourceUrl, ep.episodeId)?.let { n ->
+                                                                danmakuEngine.fetchCount(anime.sourceUrl, ep.episodeId)?.let { n ->
                                                                     if (k !in dmEpCounts) dmEpCounts = dmEpCounts + (k to n)
                                                                 }
                                                             }

@@ -17,7 +17,20 @@ import java.util.TimeZone
  * Keep ZERO android.* / org.json.* imports in this file so RangeProbe.ps1 compiles and
  * exercises the exact production implementation directly.
  */
-const val PRISM_CORE_USER_AGENT = "Prism/0.15.6 (Android)"
+private const val PRISM_FALLBACK_USER_AGENT = "Prism/0.15.126 (Android)"
+
+@Volatile
+private var configuredPrismCoreUserAgent: String = PRISM_FALLBACK_USER_AGENT
+
+val PRISM_CORE_USER_AGENT: String
+    get() = configuredPrismCoreUserAgent
+
+fun configurePrismCoreUserAgent(userAgent: String) {
+    val clean = userAgent.trim()
+    if (clean.isNotEmpty()) {
+        configuredPrismCoreUserAgent = clean
+    }
+}
 
 data class EntryOriginTag(val entryUrl: String)
 
@@ -377,6 +390,25 @@ class SignedUrlSession(
         }
     }
 
+    // libmpv follows redirects internally. Its reported URL can still be the entry
+    // even when the failed request went to a CDN. Recheck the entry once on error.
+    @Volatile
+    var nativeRedirects = false
+        private set
+
+    fun retryNativeOpen(): RefreshResult = synchronized(lock) {
+        if (cancelled) return RefreshResult.Cancelled
+        if (!nativeRedirects) return RefreshResult.Exhausted("Native redirect already retried")
+        nativeRedirects = false
+        resolveFromEntryLocked(isProactive = false, nowMs = nowProvider())
+    }
+
+    fun openWithNativeRedirects(): DirectAuthProbeResult = synchronized(lock) {
+        check(currentUrl == entryUrl && headers.keys.all { it.equals("User-Agent", true) })
+        nativeRedirects = true
+        DirectAuthProbeResult(entryUrl, allowAuthHeader = false)
+    }
+
     fun probeDirectAuthSafety(): DirectAuthProbeResult =
         resolveDirectUrlForPlayback(checkAuthHeader = true)
 
@@ -438,6 +470,10 @@ class SignedUrlSession(
             if (cancelled) return RefreshResult.Cancelled
             // Distinguish origin server authentication failure vs redirected CDN signature failure.
             if (failedUrl == entryUrl && sameOrigin(failedUrl, entryUrl) && currentUrl == entryUrl) {
+                if (nativeRedirects) {
+                    nativeRedirects = false
+                    return resolveFromEntryLocked(isProactive = false, nowMs = nowMs)
+                }
                 return RefreshResult.OriginAuthFailure(httpCode, "HTTP $httpCode from origin server")
             }
             // Single-flight coalescing: concurrent 403s for the same stale URL reuse the refreshed URL.
