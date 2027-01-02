@@ -44,7 +44,11 @@
 
 > 如未来公开发布包含自定义重编 `.so` 的发行包，须同步提供对应的构建脚本、准确源码版本/提交及完整对应源码（Corresponding Source）以满足 GPL/LGPL 再分发义务。
 
+## 社区参考与适配
+
+- ExoPlayer ASS 字幕 **Canvas / OpenGL** 渲染模式切换与屏幕物理像素上限控制参考适配自 [ssabv/PrismPlayer](https://github.com/ssabv/PrismPlayer)（GPL-3.0）。
+
 ## 品牌与免责声明
 
-- 开源版源码与 CI 构建包采用纯文字评分胶囊与「棱镜默认 / 极简磨砂」内置徽章，不包含第三方品牌商标图。
+- 开源版源码与 CI 构建包采用 100% 原创矢量评分图标与「流光色阶 / 无界字标 / 线性图徽」三套原创内置徽章（Compose `Canvas` / 纯排版绘制），不包含第三方品牌商标图。
 - Emby、Jellyfin、Dolby Vision、IMDb、TMDB、豆瓣、Rotten Tomatoes、Metacritic 等名称或图标归各自权利人所有；本项目为独立开源项目，未取得任何上述第三方的背书或授权关联。
