@@ -318,6 +318,16 @@ class Media3PlaybackEngine(private val screenPixelCount: () -> Int = { 1920 * 10
     private var activeDiskPrefetchUri: String = ""
     @Volatile
     private var activeDiskTotalBytes: Long = -1L
+
+    @Volatile
+    private var activeIsoSeekUri: String? = null
+    @Volatile
+    private var activeIsoSeekIndex: com.prism.player.core.disc.ClpiSeekIndex? = null
+
+    internal fun setActiveIsoSeekIndex(uri: String?, index: com.prism.player.core.disc.ClpiSeekIndex?) {
+        activeIsoSeekUri = uri
+        activeIsoSeekIndex = index
+    }
     // Only the primary playback reader advances this cursor. Never include subtitle or writer I/O.
     @Volatile private var playbackReadEnd = -1L
     private var diskPrefetchJob: Job? = null
@@ -779,10 +789,11 @@ class Media3PlaybackEngine(private val screenPixelCount: () -> Int = { 1920 * 10
         }
     }
 
-    private class BluRayTsPayloadReaderFactory : TsPayloadReader.Factory {
+    private class BluRayTsPayloadReaderFactory(allowNonIdrKeyframes: Boolean = false) : TsPayloadReader.Factory {
         private val delegate = DefaultTsPayloadReaderFactory(
             DefaultTsPayloadReaderFactory.FLAG_ENABLE_HDMV_DTS_AUDIO_STREAMS or
-                DefaultTsPayloadReaderFactory.FLAG_IGNORE_SPLICE_INFO_STREAM
+                DefaultTsPayloadReaderFactory.FLAG_IGNORE_SPLICE_INFO_STREAM or
+                if (allowNonIdrKeyframes) DefaultTsPayloadReaderFactory.FLAG_ALLOW_NON_IDR_KEYFRAMES else 0
         )
 
         override fun createInitialPayloadReaders() = delegate.createInitialPayloadReaders()
@@ -965,7 +976,8 @@ class Media3PlaybackEngine(private val screenPixelCount: () -> Int = { 1920 * 10
 
     private fun buildMediaSourceFactory(
         dataSourceFactory: DataSource.Factory,
-        isLoopbackProxy: Boolean = false
+        isLoopbackProxy: Boolean = false,
+        clpiSeekIndex: com.prism.player.core.disc.ClpiSeekIndex? = null
     ): DefaultMediaSourceFactory {
         val assSubtitleParserFactory = AssSubtitleParserFactory(assHandler)
         val tsFlags = DefaultTsPayloadReaderFactory.FLAG_ENABLE_HDMV_DTS_AUDIO_STREAMS or
@@ -979,14 +991,24 @@ class Media3PlaybackEngine(private val screenPixelCount: () -> Int = { 1920 * 10
             val extractors = baseFactory.createExtractors()
             extractors.forEachIndexed { idx, ext ->
                 if (ext is TsExtractor) {
-                    extractors[idx] = TsExtractor(
+                    val adjuster = TimestampAdjuster(0L)
+                    val tsExtractor = TsExtractor(
                         TsExtractor.MODE_SINGLE_PMT,
                         0,
                         assSubtitleParserFactory,
-                        TimestampAdjuster(0L),
-                        BluRayTsPayloadReaderFactory(),
+                        adjuster,
+                        BluRayTsPayloadReaderFactory(allowNonIdrKeyframes = clpiSeekIndex != null),
                         512 * 1024
                     )
+                    extractors[idx] = if (clpiSeekIndex != null) {
+                        Log.i(
+                            "PrismHUD",
+                            "[ISO-CLPI] Media3 启用 CLPI 零二分索引: clip=${clpiSeekIndex.clipName} (${clpiSeekIndex.size} 点, dur=${clpiSeekIndex.durationUs / 1_000_000L}s)"
+                        )
+                        ClpiIndexedTsExtractor(tsExtractor, adjuster, clpiSeekIndex)
+                    } else {
+                        tsExtractor
+                    }
                 }
             }
             extractors
@@ -1058,7 +1080,12 @@ class Media3PlaybackEngine(private val screenPixelCount: () -> Int = { 1920 * 10
                     ctx, source, isLoopbackProxy, resolvedUri, httpFactory, preResolvedCache
                 )
             val dataSourceFactory = DefaultDataSource.Factory(ctx, remoteFactory)
-            val mediaSourceFactory = buildMediaSourceFactory(dataSourceFactory, isLoopbackProxy = isLoopbackProxy)
+            val clpiIndex = activeIsoSeekIndex?.takeIf { isLoopbackProxy && activeIsoSeekUri == resolvedUri }
+            val mediaSourceFactory = buildMediaSourceFactory(
+                dataSourceFactory,
+                isLoopbackProxy = isLoopbackProxy,
+                clpiSeekIndex = clpiIndex
+            )
 
             externalSubtitles.clear()
             _hasActiveAssTrack.value = false
@@ -2883,6 +2910,7 @@ class Media3PlaybackEngine(private val screenPixelCount: () -> Int = { 1920 * 10
     }
 
     private fun addLog(level: String, prefix: String, text: String) {
+        if (!PrismDiagLog.isEnabled && !level.equals("error", true) && !level.equals("fatal", true)) return
         val entry = EngineLogLine(level = level, prefix = prefix, text = text)
         _logs.update { current ->
             val next = current + entry

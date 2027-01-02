@@ -66,6 +66,12 @@ class LocalIsoHttpProxy(
     var supportsTsStream: Boolean = false
         private set
 
+    val clpiSeekIndex: ClpiSeekIndex?
+        get() = entry.clpiSeekIndex
+
+    val clipCount: Int
+        get() = entry.clipCount
+
     val streamUrl: String
         get() = "http://127.0.0.1:$port/stream.m2ts"
 
@@ -237,6 +243,7 @@ class LocalIsoHttpProxy(
             val n = minOf(remaining, (hc.size - rel).toLong()).toInt()
             if (n > 0) {
                 out.write(hc, rel, n)
+                out.flush()
                 vOffset += n
                 remaining -= n
                 if (remaining <= 0L || !keepAlive()) return
@@ -249,6 +256,7 @@ class LocalIsoHttpProxy(
             if (rel >= 0 && rel < tc.size) {
                 val n = minOf(remaining, (tc.size - rel).toLong()).toInt()
                 out.write(tc, rel, n)
+                out.flush()
                 vOffset += n
                 remaining -= n
                 if (remaining <= 0L || !keepAlive()) return

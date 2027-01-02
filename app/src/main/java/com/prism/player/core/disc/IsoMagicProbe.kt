@@ -12,6 +12,14 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.util.Locale
 
+enum class DiscKind {
+    BD_ISO,
+    DVD_ISO,
+    BDMV_FOLDER,
+    DVD_FOLDER,
+    NONE
+}
+
 /**
  * 双重 ISO 识别（模块一）：
  *  1) 元数据线索：MediaSource.Container / Path / techSpecs.isIso / 名称后缀；
@@ -25,9 +33,106 @@ object IsoMagicProbe {
     const val PROBE_LENGTH = 64 * 1024
     private val MAGICS = listOf("CD001", "BEA01", "NSR02", "NSR03")
     private val NON_DISC_CONTAINERS = setOf(
-        "mkv", "matroska", "mp4", "m4v", "mov", "webm", "avi", "flv", "wmv",
+        "mkv", "matroska", "mp4", "isom", "m4v", "mov", "webm", "avi", "flv", "wmv",
         "m3u8", "hls", "mpd", "dash", "asf", "rmvb"
     )
+    private val ISO_CONTAINERS = setOf("iso", "bd-iso", "bdiso")
+    private val DVD_ISO_CONTAINERS = setOf("dvd-iso", "dvdiso")
+    private val ISO_TOKEN_REGEX = Regex(
+        """(?:^|[\s._\-\[\]()/\\])(bd-?iso|iso)(?:$|[\s._\-\[\]()/\\])""",
+        RegexOption.IGNORE_CASE
+    )
+
+    /**
+     * 零开销纯内存光盘类型识别：区分蓝光 ISO、DVD ISO、BDMV 文件夹与 DVD 文件夹，
+     * 兼容 Emby/Jellyfin/STRM 常见字段与带 `?sign=` 的直链路径。
+     * 注意：`container` 使用精确 token 匹配（不匹配 MP4 的 `isom`），
+     * 仅在无显式非光盘容器/扩展名时才对名称启用词边界 `ISO` 正则。
+     */
+    fun detectDiscKind(
+        container: String? = null,
+        path: String? = null,
+        name: String? = null,
+        videoType: String? = null,
+        isoType: String? = null,
+        fallbackPath: String? = null
+    ): DiscKind {
+        val tokens = container?.lowercase(Locale.US)?.trim().orEmpty()
+            .split(',').map { it.trim() }.filter { it.isNotEmpty() }
+        val vType = videoType?.trim()?.lowercase(Locale.US).orEmpty()
+        val iType = isoType?.trim()?.lowercase(Locale.US).orEmpty()
+        val cleanPath = path?.substringBefore('?')?.trim().orEmpty()
+        val cleanFallback = fallbackPath?.substringBefore('?')?.trim().orEmpty()
+        val cleanName = name?.substringBefore('?')?.trim().orEmpty()
+        val isDvdHint = iType == "dvd" || vType == "dvd" || tokens.any { it in DVD_ISO_CONTAINERS }
+
+        // 1) Explicit IsoType
+        if (iType == "dvd") return DiscKind.DVD_ISO
+        if (iType == "bluray" || iType == "blu-ray") return DiscKind.BD_ISO
+
+        // 2) Exact container tokens (never matches MP4 "isom")
+        if (tokens.any { it in DVD_ISO_CONTAINERS }) return DiscKind.DVD_ISO
+        if (tokens.any { it in ISO_CONTAINERS }) {
+            return if (isDvdHint) DiscKind.DVD_ISO else DiscKind.BD_ISO
+        }
+
+        // 3) Path / fallbackPath suffix & disc folder structure
+        for (p in listOf(cleanPath, cleanFallback)) {
+            if (p.isEmpty()) continue
+            val lower = p.lowercase(Locale.US)
+            if (lower.endsWith(".iso")) {
+                return if (isDvdHint) DiscKind.DVD_ISO else DiscKind.BD_ISO
+            }
+            if (lower.contains("/bdmv/") || lower.contains("\\bdmv\\")) {
+                return DiscKind.BDMV_FOLDER
+            }
+            if (lower.contains("/video_ts/") || lower.contains("\\video_ts\\")) {
+                return DiscKind.DVD_FOLDER
+            }
+        }
+
+        // 4) VideoType semantics in Emby/Jellyfin
+        when (vType) {
+            "iso" -> return DiscKind.BD_ISO
+            "bluray", "blu-ray" -> return DiscKind.BDMV_FOLDER
+            "dvd" -> return DiscKind.DVD_FOLDER
+        }
+
+        // 5) Word-boundary regex only when no explicit non-disc container/extension is present
+        val hasExplicitNonDiscContainer = tokens.isNotEmpty() && tokens.all { it in NON_DISC_CONTAINERS }
+        val hasNonDiscExt = listOf(cleanPath, cleanFallback, cleanName).any { raw ->
+            raw.lowercase(Locale.US).substringAfterLast('.', missingDelimiterValue = "") in NON_DISC_CONTAINERS
+        }
+        if (!hasExplicitNonDiscContainer && !hasNonDiscExt) {
+            val lastSegment = cleanPath.substringAfterLast('/').substringAfterLast('\\')
+            for (candidate in listOf(cleanName, lastSegment)) {
+                if (candidate.isEmpty()) continue
+                if (candidate.endsWith(".iso", ignoreCase = true) || ISO_TOKEN_REGEX.containsMatchIn(candidate)) {
+                    return if (isDvdHint) DiscKind.DVD_ISO else DiscKind.BD_ISO
+                }
+            }
+        }
+        return DiscKind.NONE
+    }
+
+    /**
+     * 零开销纯内存元数据 ISO 识别：仅对真正的 ISO 镜像（BD_ISO / DVD_ISO）返回 true。
+     */
+    fun detectIsIsoMetadata(
+        container: String? = null,
+        path: String? = null,
+        name: String? = null,
+        videoType: String? = null,
+        isoType: String? = null,
+        fallbackPath: String? = null
+    ): Boolean = detectDiscKind(
+        container = container,
+        path = path,
+        name = name,
+        videoType = videoType,
+        isoType = isoType,
+        fallbackPath = fallbackPath
+    ).let { it == DiscKind.BD_ISO || it == DiscKind.DVD_ISO }
 
     /** 明确为非光盘常规封装时返回 true，跳过起播前的串行 64KB Range 探测，避免拖慢 Emby/Jellyfin 秒开。 */
     fun isDefinitelyNonDiscContainer(
@@ -39,7 +144,13 @@ object IsoMagicProbe {
         val cLower = containerHint.lowercase(Locale.US).trim()
         if (cLower.isNotEmpty()) {
             val tokens = cLower.split(',').map { it.trim() }.filter { it.isNotEmpty() }
-            if (tokens.any { it.contains("iso") || it.contains("bluray") || it.contains("blu-ray") || it.contains("bdmv") || it == "ts" || it == "m2ts" || it == "mpegts" || it == "udf" }) {
+            if (tokens.any {
+                    it in ISO_CONTAINERS || it in DVD_ISO_CONTAINERS ||
+                        it.contains("bluray") || it.contains("blu-ray") ||
+                        it.contains("bdmv") || it == "ts" || it == "m2ts" ||
+                        it == "mpegts" || it == "udf"
+                }
+            ) {
                 return false
             }
             if (tokens.isNotEmpty() && tokens.all { it in NON_DISC_CONTAINERS }) {
@@ -55,7 +166,10 @@ object IsoMagicProbe {
         return false
     }
 
-    /** 仅基于元数据判断（可能漏判，因此还需配合 [probeRemote] / [probeLocal]）。 */
+    /**
+     * 仅基于元数据判断是否应进入蓝光 ISO/UDF 桥接链路（与 [detectDiscKind] 口径统一）。
+     * DVD_ISO / BDMV_FOLDER / DVD_FOLDER 均返回 false，避免误走蓝光 UDF 解析。
+     */
     fun looksLikeDiscByMetadata(
         isIsoHint: Boolean,
         displayName: String,
@@ -63,17 +177,22 @@ object IsoMagicProbe {
         containerHint: String = "",
         pathHint: String = ""
     ): Boolean {
-        if (isIsoHint) return true
-        val c = containerHint.lowercase(Locale.US)
-        if (c.contains("iso") || c.contains("bluray") || c.contains("blu-ray") ||
-            c.contains("bdmv") || c.contains("udf")
-        ) return true
-        val p = pathHint.lowercase(Locale.US)
-        if (p.endsWith(".iso") || p.contains(".iso?") || p.contains("/bdmv/")) return true
-        val name = displayName.lowercase(Locale.US)
-        if (name.endsWith(".iso")) return true
-        val u = uri.lowercase(Locale.US).substringBefore('?')
-        if (u.endsWith(".iso")) return true
+        val kind = detectDiscKind(
+            container = containerHint,
+            path = pathHint,
+            name = displayName,
+            fallbackPath = uri
+        )
+        if (kind == DiscKind.BD_ISO) return true
+        if (kind == DiscKind.DVD_ISO || kind == DiscKind.BDMV_FOLDER || kind == DiscKind.DVD_FOLDER) {
+            return false
+        }
+        val tokens = containerHint.lowercase(Locale.US).trim()
+            .split(',').map { it.trim() }.filter { it.isNotEmpty() }
+        if (tokens.any { it == "udf" }) return true
+        if (isIsoHint && !isDefinitelyNonDiscContainer(containerHint, pathHint, displayName, uri)) {
+            return true
+        }
         return false
     }
 

@@ -30,9 +30,23 @@ internal data class StartupReport(
 internal data class StreamTiming(val redirects: Int, val redirectMs: Long, val firstByteMs: Long, val toFrameMs: Long)
 
 internal object StartupHistory {
+    @Volatile
+    var enabled: Boolean = false
+        private set
+
     private val entries = MutableStateFlow<List<StartupReport>>(emptyList())
     val reports = entries.asStateFlow()
-    fun add(report: StartupReport) = entries.update { listOf(report) + it.take(9) }
+
+    fun setEnabled(value: Boolean) {
+        enabled = value
+        if (!value) clear()
+    }
+
+    fun add(report: StartupReport) {
+        if (!enabled) return
+        entries.update { listOf(report) + it.take(9) }
+    }
+
     fun clear() { entries.value = emptyList() }
 }
 
@@ -64,7 +78,7 @@ class PlaybackStartup(
     internal fun sourceReady() { resolved = now() }
 
     @Synchronized internal fun begin(engine: EngineType): StartupAttempt? {
-        if (finished) return null
+        if (!StartupHistory.enabled || finished) return null
         count++
         return StartupAttempt(this, engine, now()).also { attempt = it }
     }
@@ -72,7 +86,7 @@ class PlaybackStartup(
     @Synchronized internal fun cancel() { finished = true }
 
     @Synchronized internal fun firstFrame(sender: StartupAttempt) {
-        if (finished || attempt !== sender) return
+        if (!StartupHistory.enabled || finished || attempt !== sender) return
         val end = now()
         finished = true
         StartupHistory.add(StartupReport(

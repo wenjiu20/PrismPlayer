@@ -199,6 +199,10 @@ class MainActivity : ComponentActivity() {
         setContent {
             val prefs = remember { PrismPreferences(applicationContext) }
             val settings by prefs.settings.collectAsStateWithLifecycle()
+            LaunchedEffect(settings.diagnosticLoggingEnabled) {
+                com.prism.player.core.player.PrismDiagLog.setEnabled(settings.diagnosticLoggingEnabled)
+                com.prism.player.core.player.StartupHistory.setEnabled(settings.diagnosticLoggingEnabled)
+            }
             val isDark = when (settings.themeMode) {
                 AppThemeMode.DARK -> true
                 AppThemeMode.LIGHT -> false

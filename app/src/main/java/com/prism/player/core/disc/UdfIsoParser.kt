@@ -8,6 +8,9 @@ import com.prism.player.core.network.PRISM_CORE_USER_AGENT
 import com.prism.player.core.network.RefreshResult
 import com.prism.player.core.network.SignedUrlSession
 import com.prism.player.core.network.sameOrigin
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import okhttp3.Call
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -35,7 +38,10 @@ data class ByteExtent(
 data class DiscStreamEntry(
     val name: String,
     val totalSize: Long,
-    val extents: List<ByteExtent>
+    val extents: List<ByteExtent>,
+    val clpiSeekIndex: ClpiSeekIndex? = null,
+    val clpiChecked: Boolean = false,
+    val clipCount: Int = 1
 )
 
 interface RandomAccessSource : Closeable {
@@ -130,17 +136,46 @@ class HttpRangeSource(
 
     override fun readRange(offset: Long, length: Int): ByteArray {
         require(offset >= 0)
-        if (length <= 0) return ByteArray(0)
-        // Cache small metadata reads (<= 64 KB) for snappy UDF tree traversal
-        if (length <= 65536) {
+        if (length <= 0 || offset >= totalSize) return ByteArray(0)
+        val count = minOf(length.toLong(), totalSize - offset).toInt()
+        // Coalesce small metadata reads (<= 64 KiB) via 256 KiB aligned block cache for fast cold UDF traversal
+        if (count <= 65536) {
+            val out = ByteArray(count)
+            var written = 0
+            while (written < count) {
+                val curOffset = offset + written
+                val blockStart = (curOffset / METADATA_BLOCK_SIZE.toLong()) * METADATA_BLOCK_SIZE.toLong()
+                val block = readAlignedBlock(blockStart)
+                val inBlockOff = (curOffset - blockStart).toInt()
+                if (inBlockOff >= block.size) break
+                val copyLen = minOf(count - written, block.size - inBlockOff)
+                System.arraycopy(block, inBlockOff, out, written, copyLen)
+                written += copyLen
+            }
+            return if (written == count) out else out.copyOf(written)
+        }
+        return fetchExactRange(offset, count.toLong())
+    }
+
+    private fun readAlignedBlock(blockStart: Long): ByteArray {
+        synchronized(sectorCache) {
+            sectorCache[blockStart]?.let { return it }
+        }
+        val blockLen = minOf(METADATA_BLOCK_SIZE.toLong(), totalSize - blockStart)
+        val fetched = fetchExactRange(blockStart, blockLen)
+        if (fetched.isNotEmpty()) {
             synchronized(sectorCache) {
-                sectorCache[offset]?.let { cached ->
-                    if (cached.size >= length) return cached.copyOf(length)
+                while (sectorCache.size >= MAX_METADATA_BLOCKS) {
+                    val firstKey = sectorCache.keys.firstOrNull() ?: break
+                    sectorCache.remove(firstKey)
                 }
+                sectorCache[blockStart] = fetched
             }
         }
-        if (offset >= totalSize) return ByteArray(0)
-        val count = minOf(length.toLong(), totalSize - offset)
+        return fetched
+    }
+
+    private fun fetchExactRange(offset: Long, count: Long): ByteArray {
         val end = offset + (count - 1)
         var renewed = false
         while (true) {
@@ -173,17 +208,7 @@ class HttpRangeSource(
                     is RefreshResult.Failed -> throw java.net.ProtocolException("CDN_EXPIRED: ${r.message}")
                 }
             }
-            val result = data ?: throw java.net.ProtocolException("HTTP range auth/expiry error ($failedCode) at $offset-$end")
-            if (length <= 65536 && result.isNotEmpty()) {
-                synchronized(sectorCache) {
-                    if (sectorCache.size > 128) {
-                        val firstKey = sectorCache.keys.firstOrNull()
-                        if (firstKey != null) sectorCache.remove(firstKey)
-                    }
-                    sectorCache[offset] = result
-                }
-            }
-            return result
+            return data ?: throw java.net.ProtocolException("HTTP range auth/expiry error ($failedCode) at $offset-$end")
         }
     }
 
@@ -209,18 +234,20 @@ class HttpRangeSource(
         }
 
         if (actualLength <= 512L * 1024L) {
-            val data = fetchChunkWithRetry(offset, maxEnd, isRunning) { onCallCreated?.invoke(it) }
-            if (!isRunning()) return 0L
-            out.write(data)
-            val wrote = data.size.toLong()
-            synchronized(streamStageLock) {
-                lastStreamEndOffset = offset + wrote
-                contiguousWritten = (baseContiguous + wrote).coerceAtMost(8L * 1024L * 1024L)
+            val wrote = streamChunkDirectlyWithRetry(offset, maxEnd, out, isRunning) {
+                onCallCreated?.invoke(it)
+            }
+            if (wrote > 0L) {
+                synchronized(streamStageLock) {
+                    lastStreamEndOffset = offset + wrote
+                    contiguousWritten = (baseContiguous + wrote).coerceAtMost(8L * 1024L * 1024L)
+                }
             }
             return wrote
         }
 
         // Strict progressive prefetch driven ONLY by actual contiguous bytes written to the player:
+        // Stage 0 (non-contiguous seek, first 128 KiB): direct streaming, zero 512 KiB buffering
         // Stage 1 (< 512 KiB written): 512 KiB chunks, max 1 in-flight (queued + active/writing)
         // Stage 2 (512 KiB ..< 4 MiB written): 2 MiB chunks, max 2 in-flight
         // Stage 3 (>= 4 MiB written): 4 MiB chunks, max 3 in-flight
@@ -301,6 +328,37 @@ class HttpRangeSource(
         }
 
         try {
+            if (baseContiguous == 0L) {
+                val firstLen = minOf(actualLength, 128L * 1024L)
+                val firstEnd = offset + firstLen - 1L
+                nextFetchOffset = offset + firstLen
+                val firstWrote = streamChunkDirectlyWithRetry(
+                    start = offset,
+                    end = firstEnd,
+                    out = out,
+                    isRunning = isRunning,
+                    onFirstBytesWritten = {
+                        // Start Stage 1 prefetch in parallel only AFTER first 16 KiB reached downstream,
+                        // so aborted seek probes never trigger a wasted upstream request.
+                        if (nextFetchOffset <= maxEnd && isRunning()) {
+                            enqueueNext(activeExtra = 0)
+                        }
+                    },
+                    onCallCreated = { call ->
+                        synchronized(callsForThisStream) { callsForThisStream.add(call) }
+                        onCallCreated?.invoke(call)
+                    }
+                )
+                writtenTotal += firstWrote
+                if (firstWrote < firstLen || !isRunning()) {
+                    synchronized(streamStageLock) {
+                        lastStreamEndOffset = offset + writtenTotal
+                        contiguousWritten = (baseContiguous + writtenTotal).coerceAtMost(8L * 1024L * 1024L)
+                    }
+                    return writtenTotal
+                }
+                nextFetchOffset = maxOf(nextFetchOffset, offset + firstWrote)
+            }
             enqueueNext(activeExtra = 0)
             while (inFlight.isNotEmpty() && isRunning()) {
                 val (expectedLen, future) = inFlight.removeFirst()
@@ -335,6 +393,101 @@ class HttpRangeSource(
                 inFlight.removeFirst().second.cancel(true)
             }
         }
+    }
+
+    private fun streamChunkDirectlyWithRetry(
+        start: Long,
+        end: Long,
+        out: OutputStream,
+        isRunning: () -> Boolean,
+        onFirstBytesWritten: (() -> Unit)? = null,
+        onCallCreated: (Call) -> Unit
+    ): Long {
+        val expected = end - start + 1L
+        val buf = ByteArray(16 * 1024)
+        var written = 0L
+        var retries = 0
+        var renewed = false
+        var notifiedFirst = false
+        while (written < expected && isRunning()) {
+            var activeCall: Call? = null
+            var downstreamFailed = false
+            val activeUrl = urlSession.getActiveUrl(proactiveRefresh = !renewed)
+            try {
+                val attemptOffset = start + written
+                val call = client.newCall(request(activeUrl, attemptOffset, end))
+                activeCall = call
+                onCallCreated(call)
+                if (!isRunning()) {
+                    call.cancel()
+                    return written
+                }
+                var authFailureCode = 0
+                var failedFinalUrl = activeUrl
+                call.execute().use { resp ->
+                    if (resp.code == 401 || resp.code == 403 || resp.code == 410) {
+                        authFailureCode = resp.code
+                        failedFinalUrl = resp.request.url.toString()
+                        return@use
+                    }
+                    if (resp.code == 429 || resp.code == 503) {
+                        if (retries < 4) {
+                            retries++
+                            if (isRunning()) Thread.sleep(200L * retries)
+                            return@use
+                        }
+                    }
+                    resp.validateRange(attemptOffset, end)
+                    urlSession.recordObservedIdentity(totalSize, resp.header("ETag"))
+                    val stream = resp.body!!.byteStream()
+                    while (written < expected && isRunning()) {
+                        val toRead = minOf(buf.size.toLong(), expected - written).toInt()
+                        val n = stream.read(buf, 0, toRead)
+                        if (n <= 0) throw java.io.EOFException("Incomplete range at ${start + written}")
+                        com.prism.player.core.player.PrismNetworkMeter.recordRemoteBytes(n.toLong())
+                        try {
+                            out.write(buf, 0, n)
+                            out.flush()
+                        } catch (e: java.io.IOException) {
+                            downstreamFailed = true
+                            throw e
+                        }
+                        if (!notifiedFirst) {
+                            notifiedFirst = true
+                            onFirstBytesWritten?.invoke()
+                        }
+                        written += n
+                    }
+                }
+                if (authFailureCode != 0) {
+                    if (renewed) {
+                        throw java.net.ProtocolException("CDN_EXPIRED: HTTP $authFailureCode persisted after refresh at $attemptOffset-$end")
+                    }
+                    when (val r = urlSession.refreshOnAuthFailure(failedFinalUrl, authFailureCode)) {
+                        is RefreshResult.Refreshed -> {
+                            renewed = true
+                            continue
+                        }
+                        is RefreshResult.IdentityMismatch -> throw java.net.ProtocolException("IDENTITY_MISMATCH: ${r.message}")
+                        is RefreshResult.OriginAuthFailure -> throw java.net.ProtocolException("HTTP_AUTH_FAILED: ${r.message}")
+                        is RefreshResult.Exhausted -> throw java.net.ProtocolException("CDN_EXPIRED: ${r.message}")
+                        RefreshResult.Cancelled -> return written
+                        is RefreshResult.Failed -> throw java.net.ProtocolException("CDN_EXPIRED: ${r.message}")
+                    }
+                }
+            } catch (e: Exception) {
+                activeCall?.cancel()
+                if (downstreamFailed || !isRunning()) return written
+                if ((e is java.net.SocketException || e is java.io.InterruptedIOException ||
+                        e is java.io.EOFException) && retries < 4) {
+                    retries++
+                    if (isRunning()) runCatching { Thread.sleep(200L * retries) }
+                    continue
+                }
+                throw e
+            }
+        }
+        return written
     }
 
     private fun fetchChunkWithRetry(
@@ -418,6 +571,8 @@ class HttpRangeSource(
     }
 
     companion object {
+        private const val METADATA_BLOCK_SIZE = 256 * 1024
+        private const val MAX_METADATA_BLOCKS = 32
         private val workerSeq = AtomicInteger(1)
         private val prefetchExecutor = ThreadPoolExecutor(
             3,
@@ -657,25 +812,30 @@ object UdfIsoParser {
                 }
             }
 
+            val clipinfEntry = bdmvEntries.firstOrNull { it.name.equals("CLIPINF", ignoreCase = true) && it.isDir }
+
             // Prefer main-feature BDMV/PLAYLIST/*.mpls (multi-clip seamless branching support!)
             val playlistEntry = bdmvEntries.firstOrNull { it.name.equals("PLAYLIST", ignoreCase = true) && it.isDir }
             if (playlistEntry != null && clipMap.isNotEmpty()) {
-                val mplsMain = resolveMainFeatureFromMpls(reader, playlistEntry.icb, clipMap)
+                val mplsMain = resolveMainFeatureFromMpls(reader, playlistEntry.icb, clipinfEntry?.icb, clipMap)
                 if (mplsMain != null) {
                     Log.i(
                         "PrismHUD",
-                        "[ISO-BRIDGE] 成功通过 MPLS 解析主正片: ${mplsMain.name} (${String.format(Locale.US, "%.1f", mplsMain.totalSize / 1048576.0)} MB, ${mplsMain.extents.size} extents)"
+                        "[ISO-BRIDGE] 成功通过 MPLS 解析主正片: ${mplsMain.name} (${String.format(Locale.US, "%.1f", mplsMain.totalSize / 1048576.0)} MB, ${mplsMain.extents.size} extents, clpi=${mplsMain.clpiSeekIndex?.size ?: 0}pts)"
                     )
                     return mplsMain
                 }
             }
 
             val main = clipMap.values.maxByOrNull { it.totalSize } ?: return null
+            val mainBaseName = main.name.substringBeforeLast('.').lowercase(Locale.US)
+            val clpiIndex = clipinfEntry?.let { loadClpiForClip(reader, it.icb, mainBaseName, main.totalSize) }
+            val result = main.copy(clpiSeekIndex = clpiIndex, clpiChecked = true)
             Log.i(
                 "PrismHUD",
-                "[ISO-BRIDGE] 成功解析真蓝光 UDF: BDMV/STREAM/${main.name} (${String.format(Locale.US, "%.1f", main.totalSize / 1048576.0)} MB, ${main.extents.size} extents, 共 ${clipMap.size} 个 m2ts)"
+                "[ISO-BRIDGE] 成功解析真蓝光 UDF: BDMV/STREAM/${result.name} (${String.format(Locale.US, "%.1f", result.totalSize / 1048576.0)} MB, ${result.extents.size} extents, 共 ${clipMap.size} 个 m2ts, clpi=${clpiIndex?.size ?: 0}pts)"
             )
-            main
+            result
         }.getOrElse { err ->
             Log.w("PrismHUD", "[ISO-BRIDGE] UDF 解析异常: ${err.message}")
             null
@@ -734,6 +894,26 @@ private class UdfVolumeReader(
     }
 
     fun readFileBytes(isoOffset: Long, length: Int): ByteArray = source.readRange(isoOffset, length)
+
+    fun readFileContent(icb: LongAd, maxBytes: Int): ByteArray? {
+        val fe = readFileEntry(icb.partRef, icb.block) ?: return null
+        if (fe.infoLength <= 0L || fe.infoLength > maxBytes.toLong()) return null
+        if (fe.allocType == 3) {
+            return if (fe.allocData.size <= maxBytes) fe.allocData else null
+        }
+        val exts = resolveExtents(icb.partRef, fe)
+        if (exts.isEmpty()) return null
+        val out = ByteArray(fe.infoLength.toInt())
+        var w = 0
+        for (ext in exts) {
+            if (w >= out.size) break
+            val chunk = readFileBytes(ext.isoOffset, minOf(ext.length, (out.size - w).toLong()).toInt())
+            if (chunk.isEmpty()) break
+            System.arraycopy(chunk, 0, out, w, minOf(chunk.size, out.size - w))
+            w += chunk.size
+        }
+        return if (w > 0) (if (w == out.size) out else out.copyOf(w)) else null
+    }
 
     fun readFileEntry(partRef: Int, block: Long): FileEntryInfo? {
         val bytes = readBlock(partRef, block, blockSize.toInt())
@@ -907,67 +1087,112 @@ private class UdfVolumeReader(
     }
 }
 
+private fun loadClpiForClip(
+    reader: UdfVolumeReader,
+    clipinfDirIcb: LongAd,
+    clipBaseName: String,
+    clipTotalBytes: Long
+): ClpiSeekIndex? = runCatching {
+    val targetName = "$clipBaseName.clpi"
+    val clpiEntry = reader.readDirectory(clipinfDirIcb)
+        .firstOrNull { !it.isDir && it.name.equals(targetName, ignoreCase = true) }
+    if (clpiEntry == null) {
+        Log.i("PrismHUD", "[ISO-CLPI] 未找到 $targetName，回退标准 Seek")
+        return@runCatching null
+    }
+    val bytes = reader.readFileContent(clpiEntry.icb, 4 * 1024 * 1024)
+    if (bytes == null || bytes.size < 40) {
+        Log.w("PrismHUD", "[ISO-CLPI] 读取 $targetName 失败或体积超限，回退标准 Seek")
+        return@runCatching null
+    }
+    val parsed = ClpiParser.parse(clipBaseName, bytes, clipTotalBytes)
+    if (parsed != null) {
+        Log.i(
+            "PrismHUD",
+            "[ISO-CLPI] 解析成功: $targetName (${parsed.size} 点, dur=${parsed.durationUs / 1_000_000L}s, size=${bytes.size}B)"
+        )
+    } else {
+        Log.i("PrismHUD", "[ISO-CLPI] 跳过 $targetName (非单 STC 或 EP_map 不满足要求)，回退标准 Seek")
+    }
+    parsed
+}.onFailure { err ->
+    Log.w("PrismHUD", "[ISO-CLPI] 解析 $clipBaseName.clpi 异常: ${err.message}")
+}.getOrNull()
+
+internal data class ParsedMplsPlaylist(
+    val name: String,
+    val durationTicks: Long,
+    val clips: List<String>
+)
+
+internal fun parseMplsPlaylist(
+    name: String,
+    bytes: ByteArray,
+    availableClips: Set<String>
+): ParsedMplsPlaylist? {
+    if (bytes.size < 40) return null
+    val magic = String(bytes, 0, 8, Charsets.US_ASCII)
+    if (!magic.startsWith("MPLS")) return null
+    val plStart = beU32(bytes, 8).toInt()
+    if (plStart <= 0 || plStart + 10 > bytes.size) return null
+    val itemCount = beU16(bytes, plStart + 6)
+    if (itemCount <= 0 || itemCount > 120) return null
+
+    var p = plStart + 10
+    var totalTicks = 0L
+    val clips = mutableListOf<String>()
+    for (i in 0 until itemCount) {
+        if (p + 2 > bytes.size) break
+        val itemLen = beU16(bytes, p)
+        val body = p + 2
+        if (itemLen < 20 || body + itemLen > bytes.size) break
+        val clipName = String(bytes, body, 5, Charsets.US_ASCII).lowercase(Locale.US)
+        // Blu-ray MPLS PlayItem layout: name(5) + codec(4) + flags(2) + stc_id(1) => IN_time@+12, OUT_time@+16
+        val inTime = beU32(bytes, body + 12)
+        val outTime = beU32(bytes, body + 16)
+        if (outTime > inTime) {
+            totalTicks += (outTime - inTime)
+        } else {
+            return null
+        }
+        val fileKey = "$clipName.m2ts"
+        if (fileKey !in availableClips) {
+            return null
+        }
+        clips.add(fileKey)
+        p = body + itemLen
+    }
+    val maxReasonableTicks = 6L * 3600L * 45_000L // 6 hours @ 45kHz
+    if (clips.isEmpty() || clips.size > 60 || clips.size != clips.distinct().size) return null
+    if (totalTicks <= 0L || totalTicks > maxReasonableTicks) return null
+    return ParsedMplsPlaylist(name, totalTicks, clips)
+}
+
 private fun resolveMainFeatureFromMpls(
     reader: UdfVolumeReader,
     playlistDirIcb: LongAd,
+    clipinfDirIcb: LongAd?,
     clipMap: Map<String, DiscStreamEntry>
 ): DiscStreamEntry? {
-    data class ParsedPlaylist(val name: String, val durationTicks: Long, val clips: List<String>)
-    val mplsFiles = reader.readDirectory(playlistDirIcb)
+    val allMpls = reader.readDirectory(playlistDirIcb)
         .filter { !it.isDir && it.name.lowercase(Locale.US).endsWith(".mpls") }
-        .take(40)
-    if (mplsFiles.isEmpty()) return null
+    if (allMpls.isEmpty()) return null
+
+    val likelyObfuscated = allMpls.size > 100
+    val mplsFiles = allMpls
+        .sortedWith(compareBy<DirEntry>({ !it.name.equals("00800.mpls", ignoreCase = true) }, { it.name.lowercase(Locale.US) }))
+        .take(64)
+    val largestClipBytes = clipMap.values.maxOfOrNull { it.totalSize } ?: 0L
 
     val playlists = mplsFiles.mapNotNull { entry ->
         runCatching {
-            val fe = reader.readFileEntry(entry.icb.partRef, entry.icb.block) ?: return@runCatching null
-            if (fe.infoLength < 40L || fe.infoLength > 512L * 1024L) return@runCatching null
-            val bytes = if (fe.allocType == 3) {
-                fe.allocData
-            } else {
-                val exts = reader.resolveExtents(entry.icb.partRef, fe)
-                if (exts.isEmpty()) return@runCatching null
-                val out = ByteArray(fe.infoLength.toInt())
-                var w = 0
-                for (ext in exts) {
-                    if (w >= out.size) break
-                    val chunk = reader.readFileBytes(ext.isoOffset, minOf(ext.length, (out.size - w).toLong()).toInt())
-                    System.arraycopy(chunk, 0, out, w, minOf(chunk.size, out.size - w))
-                    w += chunk.size
-                }
-                out
-            }
-            if (bytes.size < 40) return@runCatching null
-            val magic = String(bytes, 0, 8, Charsets.US_ASCII)
-            if (!magic.startsWith("MPLS")) return@runCatching null
-            val plStart = beU32(bytes, 8).toInt()
-            if (plStart <= 0 || plStart + 10 > bytes.size) return@runCatching null
-            val itemCount = beU16(bytes, plStart + 6)
-            if (itemCount <= 0 || itemCount > 120) return@runCatching null
-
-            var p = plStart + 10
-            var totalTicks = 0L
-            val clips = mutableListOf<String>()
-            for (i in 0 until itemCount) {
-                if (p + 2 > bytes.size) break
-                val itemLen = beU16(bytes, p)
-                val body = p + 2
-                if (itemLen < 20 || body + itemLen > bytes.size) break
-                val clipName = String(bytes, body, 5, Charsets.US_ASCII).lowercase(Locale.US)
-                val inTime = beU32(bytes, body + 14)
-                val outTime = beU32(bytes, body + 18)
-                if (outTime > inTime) {
-                    totalTicks += (outTime - inTime)
-                }
-                val fileKey = "$clipName.m2ts"
-                if (clipMap.containsKey(fileKey)) {
-                    clips.add(fileKey)
-                }
-                p = body + itemLen
-            }
-            val maxReasonableTicks = 6L * 3600L * 45_000L // 6 hours @ 45kHz
-            if (clips.isEmpty() || totalTicks <= 0L || totalTicks > maxReasonableTicks) null
-            else ParsedPlaylist(entry.name, totalTicks, clips)
+            val bytes = reader.readFileContent(entry.icb, 512 * 1024) ?: return@runCatching null
+            val parsed = parseMplsPlaylist(entry.name, bytes, clipMap.keys) ?: return@runCatching null
+            // Conservative ScreenPass guard: don't gamble on multi-clip lists inside heavily obfuscated discs
+            if (likelyObfuscated && parsed.clips.size > 1) return@runCatching null
+            val sumBytes = parsed.clips.sumOf { clipMap[it]?.totalSize ?: 0L }
+            if (largestClipBytes > 0L && sumBytes < largestClipBytes / 2L) return@runCatching null
+            parsed
         }.getOrNull()
     }
 
@@ -980,10 +1205,17 @@ private fun resolveMainFeatureFromMpls(
         totalBytes += clip.totalSize
     }
     if (mergedExtents.isEmpty() || totalBytes <= 0L) return null
+    val clpiIndex = if (best.clips.size == 1 && clipinfDirIcb != null) {
+        val singleClipBase = best.clips.first().substringBeforeLast('.').lowercase(Locale.US)
+        loadClpiForClip(reader, clipinfDirIcb, singleClipBase, totalBytes)
+    } else null
     return DiscStreamEntry(
         name = "${best.name} (${best.clips.size} clips)",
         totalSize = totalBytes,
-        extents = mergedExtents
+        extents = mergedExtents,
+        clpiSeekIndex = clpiIndex,
+        clpiChecked = true,
+        clipCount = best.clips.size
     )
 }
 
@@ -1040,6 +1272,9 @@ object UdfDiscCache {
     private const val MAX_ENTRIES = 32
 
     private val memCache = LinkedHashMap<String, DiscStreamEntry>(16, 0.75f, true)
+    private val clpiFiles = HashMap<String, String>()
+    private val _revision = MutableStateFlow(0)
+    val revision: StateFlow<Int> = _revision.asStateFlow()
     @Volatile
     private var loadedFromDisk = false
 
@@ -1063,8 +1298,22 @@ object UdfDiscCache {
                         add(ByteExtent(pair.optLong(0), pair.optLong(1)))
                     }
                 }
+                val clpiChecked = obj.optBoolean("clpiChecked", false)
+                val clpiFile = obj.optString("clpiFile", "").takeIf { it.isNotBlank() }
+                val clipCount = obj.optInt("clipCount", 1).coerceAtLeast(1)
                 if (name.isNotBlank() && total > 0L && exts.isNotEmpty()) {
-                    memCache[k] = DiscStreamEntry(name, total, exts)
+                    // Lazy-load CLPI .bin only inside get() to keep hasSourcePrefix/hasCachedIso lightweight
+                    memCache[k] = DiscStreamEntry(
+                        name = name,
+                        totalSize = total,
+                        extents = exts,
+                        clpiSeekIndex = null,
+                        clpiChecked = clpiChecked,
+                        clipCount = clipCount
+                    )
+                    if (clpiFile != null) {
+                        clpiFiles[k] = clpiFile
+                    }
                 }
             }
         }
@@ -1073,23 +1322,107 @@ object UdfDiscCache {
     @Synchronized
     fun get(context: Context, key: String): DiscStreamEntry? {
         ensureLoaded(context)
-        return memCache[key]
+        val entry = memCache[key] ?: return null
+        if (entry.clpiSeekIndex == null) {
+            val cf = clpiFiles[key]
+            if (cf != null) {
+                val loaded = ClpiDiskCache.get(context, cf)
+                if (loaded != null) {
+                    val hydrated = entry.copy(clpiSeekIndex = loaded)
+                    memCache[key] = hydrated
+                    return hydrated
+                } else {
+                    clpiFiles.remove(key)
+                    val degraded = entry.copy(clpiChecked = false)
+                    memCache[key] = degraded
+                    return degraded
+                }
+            }
+        }
+        return entry
+    }
+
+    @Synchronized
+    fun hasCachedIso(
+        context: Context,
+        serverId: String?,
+        itemId: String?,
+        mediaSourceId: String?,
+        isSingleVersion: Boolean
+    ): Boolean {
+        if (serverId.isNullOrBlank() || itemId.isNullOrBlank()) return false
+        ensureLoaded(context)
+        if (!mediaSourceId.isNullOrBlank()) {
+            val exactPrefix = "$serverId|$itemId|$mediaSourceId|"
+            if (memCache.keys.any { it.startsWith(exactPrefix) }) return true
+            if (isSingleVersion) {
+                val legacyPrefix = "$serverId|$itemId|"
+                return memCache.keys.any { it.startsWith(legacyPrefix) && it.count { ch -> ch == '|' } == 2 }
+            }
+            return false
+        }
+        val prefix = "$serverId|$itemId|"
+        return memCache.keys.any { it.startsWith(prefix) }
+    }
+
+    @Synchronized
+    fun hasSourcePrefix(context: Context, sourceKey: String): Boolean {
+        if (sourceKey.isBlank()) return false
+        ensureLoaded(context)
+        val prefix = "$sourceKey|"
+        return memCache.keys.any { it.startsWith(prefix) }
+    }
+
+    @Synchronized
+    fun removeBySourcePrefix(context: Context, sourceKey: String) {
+        if (sourceKey.isBlank()) return
+        ensureLoaded(context)
+        val prefix = "$sourceKey|"
+        val toRemove = memCache.keys.filter { it.startsWith(prefix) }
+        if (toRemove.isEmpty()) return
+        toRemove.forEach { k ->
+            memCache.remove(k)
+            clpiFiles.remove(k)?.let { ClpiDiskCache.delete(context, it) }
+        }
+        persistLocked(context)
+        _revision.value = _revision.value + 1
     }
 
     @Synchronized
     fun put(context: Context, key: String, entry: DiscStreamEntry) {
         ensureLoaded(context)
-        memCache[key] = entry
+        val oldFile = clpiFiles.remove(key)
+        val newFile = entry.clpiSeekIndex?.let { ClpiDiskCache.put(context, key, it) }
+        if (oldFile != null && oldFile != newFile) {
+            ClpiDiskCache.delete(context, oldFile)
+        }
+        if (newFile != null) {
+            clpiFiles[key] = newFile
+        }
+        memCache[key] = entry.copy(clpiChecked = entry.clpiChecked || newFile != null)
         while (memCache.size > MAX_ENTRIES) {
             val first = memCache.keys.firstOrNull() ?: break
             memCache.remove(first)
+            clpiFiles.remove(first)?.let { ClpiDiskCache.delete(context, it) }
         }
+        persistLocked(context)
+        _revision.value = _revision.value + 1
+    }
+
+    private fun persistLocked(context: Context) {
         runCatching {
             val root = JSONObject()
             memCache.forEach { (k, v) ->
                 val extArr = JSONArray()
                 v.extents.forEach { e -> extArr.put(JSONArray().put(e.isoOffset).put(e.length)) }
-                root.put(k, JSONObject().put("name", v.name).put("totalSize", v.totalSize).put("extents", extArr))
+                val itemObj = JSONObject()
+                    .put("name", v.name)
+                    .put("totalSize", v.totalSize)
+                    .put("extents", extArr)
+                    .put("clpiChecked", v.clpiChecked)
+                    .put("clipCount", v.clipCount)
+                clpiFiles[k]?.let { itemObj.put("clpiFile", it) }
+                root.put(k, itemObj)
             }
             context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
                 .edit().putString(KEY_ENTRIES, root.toString()).apply()

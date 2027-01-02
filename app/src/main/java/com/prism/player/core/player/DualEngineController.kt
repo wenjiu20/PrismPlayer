@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.Uri
 import android.util.Log
 import android.view.Surface
+import com.prism.player.core.disc.DiscKind
 import com.prism.player.core.disc.HttpRangeSource
 import com.prism.player.core.disc.IsoMagicProbe
 import com.prism.player.core.disc.LocalIsoHttpProxy
@@ -11,6 +12,7 @@ import com.prism.player.core.disc.LocalPfdSource
 import com.prism.player.core.disc.UdfDiscCache
 import com.prism.player.core.disc.UdfIsoParser
 import com.prism.player.core.network.CrossOriginAuthStrippingInterceptor
+import com.prism.player.core.network.PrismHttp
 import com.prism.player.core.network.redactSensitiveUrl
 import com.prism.player.core.settings.EnginePreference
 import com.prism.player.core.settings.IsoPlayMode
@@ -147,15 +149,15 @@ class DualEngineController(screenPixelCount: () -> Int = { 1920 * 1080 }) {
             .build()
     }
 
-    // 起播前 64KB Range 魔数探测专用：放宽至 12s/12s/18s，避免冷 302 跳转超时漏判原盘 ISO
+    // 起播前 64KB Range 魔数探测专用：复用共享连接池并缩短超时至 5s/5s/11s，避免单次抖动阻塞 12s+
     private val isoProbeClient: OkHttpClient by lazy {
-        OkHttpClient.Builder()
+        PrismHttp.builder()
             .addNetworkInterceptor(stripAuthCrossOriginInterceptor)
             .followRedirects(true)
             .followSslRedirects(true)
-            .connectTimeout(12, TimeUnit.SECONDS)
-            .readTimeout(12, TimeUnit.SECONDS)
-            .callTimeout(18, TimeUnit.SECONDS)
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(5, TimeUnit.SECONDS)
+            .callTimeout(11, TimeUnit.SECONDS)
             .build()
     }
 
@@ -377,42 +379,75 @@ class DualEngineController(screenPixelCount: () -> Int = { 1920 * 1080 }) {
         // ISO 双重识别：① 元数据线索（Container / Path / isIsoHint）；② 0x8000 魔数 Range 探测。
         // v0.12.0：若容器/后缀明确为常规 mkv/mp4/mov/hls 等非光盘格式，跳过串行探测，避免拖慢 Emby/Jellyfin 秒开！
         val isoMode = currentIsoPlayMode
-        val metadataLooksIso = IsoMagicProbe.looksLikeDiscByMetadata(
+        val discKind = IsoMagicProbe.detectDiscKind(
+            container = source.containerHint,
+            path = source.pathHint,
+            name = source.displayName,
+            fallbackPath = source.uri
+        )
+        val nonBdIsoDisc = discKind == DiscKind.DVD_ISO ||
+            discKind == DiscKind.BDMV_FOLDER ||
+            discKind == DiscKind.DVD_FOLDER
+        val metadataLooksIso = !nonBdIsoDisc && IsoMagicProbe.looksLikeDiscByMetadata(
             isIsoHint = source.isIsoHint,
             displayName = source.displayName,
             uri = source.uri,
             containerHint = source.containerHint,
             pathHint = source.pathHint
         )
-        val definitelyNonDisc = !metadataLooksIso && IsoMagicProbe.isDefinitelyNonDiscContainer(
+        val definitelyNonDisc = nonBdIsoDisc || (!metadataLooksIso && IsoMagicProbe.isDefinitelyNonDiscContainer(
             containerHint = source.containerHint,
             pathHint = source.pathHint,
             displayName = source.displayName,
             uri = source.uri
-        )
+        ))
 
         openJob = scope.launch {
-            val shouldProbe = isoMode != IsoPlayMode.DIRECT_PASSTHROUGH && !metadataLooksIso && !definitelyNonDisc
+            val sourceKey = udfSourceKey(source)
+            val knownDiscFromCache = isoMode != IsoPlayMode.DIRECT_PASSTHROUGH &&
+                !nonBdIsoDisc &&
+                !metadataLooksIso &&
+                !definitelyNonDisc &&
+                UdfDiscCache.hasSourcePrefix(ctx, sourceKey)
+            val shouldProbe = isoMode != IsoPlayMode.DIRECT_PASSTHROUGH &&
+                !nonBdIsoDisc &&
+                !metadataLooksIso &&
+                !knownDiscFromCache &&
+                !definitelyNonDisc
             val magicHit = when {
                 isoMode == IsoPlayMode.DIRECT_PASSTHROUGH -> false
                 metadataLooksIso -> true
+                knownDiscFromCache -> true
                 shouldProbe -> probeIsoMagic(source)
                 else -> false
             }
             if (openSessionSeq.get() != sessionId || !isActive) return@launch
-            if (isoMode != IsoPlayMode.DIRECT_PASSTHROUGH && (metadataLooksIso || magicHit)) {
+            if (isoMode != IsoPlayMode.DIRECT_PASSTHROUGH && (metadataLooksIso || knownDiscFromCache || magicHit)) {
+                val detectReason = when {
+                    metadataLooksIso -> "元数据 Container/Path"
+                    knownDiscFromCache -> "UDF 持久化缓存"
+                    else -> "0x8000 魔数 CD001/UDF"
+                }
                 Log.i(
                     "PrismHUD",
-                    "[ISO-DETECT] 命中蓝光镜像（${if (metadataLooksIso) "元数据 Container/Path" else "0x8000 魔数 CD001/UDF"}）: ${source.displayName}"
+                    "[ISO-DETECT] 命中蓝光镜像（$detectReason）: ${source.displayName}"
                 )
                 // 蓝光 ISO / m2ts 原盘：优先尝试 UDF 代理；Media3 走 188B /stream.ts，非 BDAV 192B 或直通失败自动回退 libmpv
                 val initialPreferTs = _activeEngineType.value == EngineType.MEDIA3
-                val resolvedPair = tryResolveUdfIso(ctx, source, sessionId, preferTs = initialPreferTs)
+                val resolvedPair = tryResolveUdfIso(
+                    ctx,
+                    source,
+                    sessionId,
+                    preferTs = initialPreferTs,
+                    knownFromCache = knownDiscFromCache
+                )
                 if (openSessionSeq.get() != sessionId || !isActive) {
                     resolvedPair?.second?.stop()
                     return@launch
                 }
-                val canMedia3PlayResolved = resolvedPair != null && resolvedPair.second.supportsTsStream
+                val canMedia3PlayResolved = resolvedPair != null &&
+                    resolvedPair.second.supportsTsStream &&
+                    resolvedPair.second.clipCount == 1
                 val effectiveEngine = if (_activeEngineType.value == EngineType.MEDIA3 &&
                     !canMedia3PlayResolved &&
                     currentOpenAllowsAutoFallback
@@ -422,7 +457,7 @@ class DualEngineController(screenPixelCount: () -> Int = { 1920 * 1080 }) {
                     _activeEngineType.value = EngineType.MPV
                     mpvEngine.initialize(ctx)
                     attachedSurface?.let { mpvEngine.attachSurface(it, surfaceWidth, surfaceHeight) }
-                    Log.i("PrismHUD", "[DUAL-CORE] 蓝光原盘非 BDAV-192 或 UDF 解析失败，自动无缝切换 libmpv")
+                    Log.i("PrismHUD", "[DUAL-CORE] 蓝光原盘多 clip / 非 BDAV-192 或 UDF 解析失败，自动无缝切换 libmpv")
                     EngineType.MPV
                 } else {
                     engineType
@@ -430,13 +465,16 @@ class DualEngineController(screenPixelCount: () -> Int = { 1920 * 1080 }) {
                 val targetSource = if (resolvedPair != null) {
                     val proxy = resolvedPair.second
                     activeIsoProxy = proxy
-                    val finalUrl = if (effectiveEngine == EngineType.MEDIA3 && proxy.supportsTsStream) {
+                    val finalUrl = if (effectiveEngine == EngineType.MEDIA3 && proxy.supportsTsStream && proxy.clipCount == 1) {
+                        media3Engine.setActiveIsoSeekIndex(proxy.tsStreamUrl, proxy.clpiSeekIndex)
                         proxy.tsStreamUrl
                     } else {
+                        media3Engine.setActiveIsoSeekIndex(null, null)
                         proxy.streamUrl
                     }
                     resolvedPair.first.copy(uri = finalUrl)
                 } else {
+                    media3Engine.setActiveIsoSeekIndex(null, null)
                     source
                 }
                 activeEffectiveSource = targetSource
@@ -444,6 +482,7 @@ class DualEngineController(screenPixelCount: () -> Int = { 1920 * 1080 }) {
                 activeEngine().open(targetSource, startPositionMs, startPaused)
                 upsertRecent(source, startPositionMs, 0L, effectiveEngine)
             } else {
+                media3Engine.setActiveIsoSeekIndex(null, null)
                 activeEffectiveSource = source
                 measureAttempt(engineType)
                 if (engineType == EngineType.MPV && knownP5Rejection(source)) {
@@ -476,11 +515,31 @@ class DualEngineController(screenPixelCount: () -> Int = { 1920 * 1080 }) {
         }
     }
 
+    private fun udfSourceKey(source: MediaSource): String =
+        if (!source.serverId.isNullOrBlank() && !source.mediaItemId.isNullOrBlank()) {
+            val msId = source.mediaSourceId?.takeIf { it.isNotBlank() }
+            if (msId != null) "${source.serverId}|${source.mediaItemId}|$msId"
+            else "${source.serverId}|${source.mediaItemId}"
+        } else {
+            source.entryUri.ifBlank { source.uri }.substringBefore('?')
+        }
+
+    private fun legacyUdfSourceKey(source: MediaSource): String? =
+        if (!source.serverId.isNullOrBlank() &&
+            !source.mediaItemId.isNullOrBlank() &&
+            !source.mediaSourceId.isNullOrBlank()
+        ) {
+            "${source.serverId}|${source.mediaItemId}"
+        } else {
+            null
+        }
+
     private suspend fun tryResolveUdfIso(
         ctx: Context,
         source: MediaSource,
         sessionId: Long,
-        preferTs: Boolean = false
+        preferTs: Boolean = false,
+        knownFromCache: Boolean = false
     ): Pair<MediaSource, LocalIsoHttpProxy>? =
         withContext(Dispatchers.IO) {
             var randomSource: com.prism.player.core.disc.RandomAccessSource? = null
@@ -503,20 +562,44 @@ class DualEngineController(screenPixelCount: () -> Int = { 1920 * 1080 }) {
                     return@withContext null
                 }
 
-                val sourceKey = if (!source.serverId.isNullOrBlank() && !source.mediaItemId.isNullOrBlank()) {
-                    "${source.serverId}|${source.mediaItemId}"
-                } else {
-                    source.entryUri.ifBlank { source.uri }.substringBefore('?')
-                }
+                val sourceKey = udfSourceKey(source)
                 val cacheKey = "$sourceKey|${randomSource.totalSize}"
-                val cachedEntry = UdfDiscCache.get(ctx, cacheKey)
-                val entry = if (cachedEntry != null) {
-                    Log.i("PrismHUD", "[ISO-BRIDGE] 命中持久化 UDF 缓存，跳过目录遍历秒开: ${cachedEntry.name}")
-                    cachedEntry
-                } else {
-                    val parsed = UdfIsoParser.probeAndResolveMainM2ts(randomSource)
-                    if (parsed != null) UdfDiscCache.put(ctx, cacheKey, parsed)
-                    parsed
+                val cachedEntry = UdfDiscCache.get(ctx, cacheKey) ?: run {
+                    // Size-matched legacy key migration avoids colliding with different-sized MKV versions
+                    val legacyKey = legacyUdfSourceKey(source)?.let { "$it|${randomSource.totalSize}" }
+                    legacyKey?.let { UdfDiscCache.get(ctx, it) }?.also { migrated ->
+                        if (migrated.clpiChecked) {
+                            UdfDiscCache.put(ctx, cacheKey, migrated)
+                        }
+                    }
+                }
+                val entry = when {
+                    cachedEntry != null && cachedEntry.clpiChecked -> {
+                        Log.i(
+                            "PrismHUD",
+                            "[ISO-BRIDGE] 命中持久化 UDF 缓存，跳过目录遍历秒开: ${cachedEntry.name} (clpi=${cachedEntry.clpiSeekIndex?.size ?: 0}pts)"
+                        )
+                        cachedEntry
+                    }
+                    cachedEntry != null -> {
+                        Log.i("PrismHUD", "[ISO-CLPI] 检测到旧版 UDF 缓存缺少 CLPI 标记，执行一次性升级解析: ${cachedEntry.name}")
+                        val parsed = UdfIsoParser.probeAndResolveMainM2ts(randomSource)
+                        if (parsed != null) {
+                            UdfDiscCache.put(ctx, cacheKey, parsed)
+                            parsed
+                        } else {
+                            cachedEntry
+                        }
+                    }
+                    else -> {
+                        val parsed = UdfIsoParser.probeAndResolveMainM2ts(randomSource)
+                        if (parsed != null) {
+                            UdfDiscCache.put(ctx, cacheKey, parsed)
+                        } else if (knownFromCache) {
+                            UdfDiscCache.removeBySourcePrefix(ctx, sourceKey)
+                        }
+                        parsed
+                    }
                 }
                 if (entry == null || openSessionSeq.get() != sessionId || !isActive) {
                     randomSource.close()
@@ -529,7 +612,7 @@ class DualEngineController(screenPixelCount: () -> Int = { 1920 * 1080 }) {
                     proxy.stop()
                     return@withContext null
                 }
-                val mappedUrl = if (preferTs && proxy.supportsTsStream) proxy.tsStreamUrl else localUrl
+                val mappedUrl = if (preferTs && proxy.supportsTsStream && proxy.clipCount == 1) proxy.tsStreamUrl else localUrl
                 Log.i(
                     "PrismHUD",
                     "[ISO-BRIDGE] 已将真蓝光 ${source.displayName} 映射至本地虚拟流 $mappedUrl (${entry.name}, bdav192=${proxy.supportsTsStream})"
@@ -567,17 +650,18 @@ class DualEngineController(screenPixelCount: () -> Int = { 1920 * 1080 }) {
         openJob?.cancel()
         stopIsoProxy()
         openJob = scope.launch {
+            val knownFromCache = UdfDiscCache.hasSourcePrefix(ctx, udfSourceKey(origSource))
             val magicHit = IsoMagicProbe.looksLikeDiscByMetadata(
                 isIsoHint = origSource.isIsoHint,
                 displayName = origSource.displayName,
                 uri = origSource.uri,
                 containerHint = origSource.containerHint,
                 pathHint = origSource.pathHint
-            ) || probeIsoMagic(origSource)
+            ) || knownFromCache || probeIsoMagic(origSource)
             if (openSessionSeq.get() != sessionId || !isActive) return@launch
             val target = if (magicHit) {
                 Log.i("PrismHUD", "[DUAL-CORE] 回退补探命中蓝光原盘 ISO，启动 UDF 代理: ${origSource.displayName}")
-                val resolvedPair = tryResolveUdfIso(ctx, origSource, sessionId)
+                val resolvedPair = tryResolveUdfIso(ctx, origSource, sessionId, knownFromCache = knownFromCache)
                 if (openSessionSeq.get() != sessionId || !isActive) {
                     resolvedPair?.second?.stop()
                     return@launch
@@ -633,14 +717,17 @@ class DualEngineController(screenPixelCount: () -> Int = { 1920 * 1080 }) {
         }
         val targetEffective = when {
             isLocalProxyUrl && proxyAlive != null && currentEffective != null -> {
-                val nextUrl = if (target == EngineType.MEDIA3 && proxyAlive.supportsTsStream) {
+                val nextUrl = if (target == EngineType.MEDIA3 && proxyAlive.supportsTsStream && proxyAlive.clipCount == 1) {
+                    media3Engine.setActiveIsoSeekIndex(proxyAlive.tsStreamUrl, proxyAlive.clpiSeekIndex)
                     proxyAlive.tsStreamUrl
                 } else {
+                    media3Engine.setActiveIsoSeekIndex(null, null)
                     proxyAlive.streamUrl
                 }
                 currentEffective.copy(uri = nextUrl)
             }
             !isLocalProxyUrl && currentEffective != null -> {
+                media3Engine.setActiveIsoSeekIndex(null, null)
                 val resolvedUrl = prev.activeResolvedUrl()
                 if (!resolvedUrl.isNullOrBlank() && resolvedUrl != currentEffective.uri) {
                     currentEffective.copy(
@@ -651,7 +738,10 @@ class DualEngineController(screenPixelCount: () -> Int = { 1920 * 1080 }) {
                     currentEffective
                 }
             }
-            else -> currentEffective
+            else -> {
+                media3Engine.setActiveIsoSeekIndex(null, null)
+                currentEffective
+            }
         }
         activeEffectiveSource = targetEffective
 
@@ -870,6 +960,13 @@ class DualEngineController(screenPixelCount: () -> Int = { 1920 * 1080 }) {
         EnginePreference.MPV -> EngineType.MPV
         EnginePreference.MEDIA3 -> EngineType.MEDIA3
         EnginePreference.AUTO -> {
+            val discKind = IsoMagicProbe.detectDiscKind(
+                container = source.containerHint,
+                path = source.pathHint,
+                name = source.displayName,
+                fallbackPath = source.uri
+            )
+            if (discKind == DiscKind.DVD_ISO) return EngineType.MPV
             val isDiscOrM2ts = IsoMagicProbe.looksLikeDiscByMetadata(
                 isIsoHint = source.isIsoHint,
                 displayName = source.displayName,
@@ -912,6 +1009,7 @@ class DualEngineController(screenPixelCount: () -> Int = { 1920 * 1080 }) {
     }
 
     private fun stopIsoProxy() {
+        media3Engine.setActiveIsoSeekIndex(null, null)
         activeIsoProxy?.stop()
         activeIsoProxy = null
     }

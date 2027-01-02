@@ -17,7 +17,7 @@ import java.util.TimeZone
  * Keep ZERO android.* / org.json.* imports in this file so RangeProbe.ps1 compiles and
  * exercises the exact production implementation directly.
  */
-private const val PRISM_FALLBACK_USER_AGENT = "Prism/0.15.127 (Android)"
+private const val PRISM_FALLBACK_USER_AGENT = "Prism/0.15.128 (Android)"
 
 @Volatile
 private var configuredPrismCoreUserAgent: String = PRISM_FALLBACK_USER_AGENT

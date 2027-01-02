@@ -21,7 +21,13 @@ class PrismApplication : Application(), ImageLoaderFactory {
         super.onCreate()
         com.prism.player.core.network.PrismUserAgent.init()
         ServerSessions.init(this)
-        PrismDiagLog.init(this)
+        val diagEnabled = getSharedPreferences("prism_settings", MODE_PRIVATE)
+            .getBoolean("diagnostic_logging_enabled", false)
+        PrismDiagLog.init(this, enabled = diagEnabled)
+        com.prism.player.core.player.StartupHistory.setEnabled(diagEnabled)
+        if (!diagEnabled) {
+            PrismDiagLog.clear()
+        }
         // Old versions persisted episode matches. Never load or recreate that file.
         java.util.concurrent.ForkJoinPool.commonPool().execute {
             deleteFile("danmaku_series_bindings.json")

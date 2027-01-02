@@ -114,6 +114,7 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
@@ -184,7 +185,9 @@ import com.prism.player.ui.components.captionTarget
 import com.prism.player.ui.theme.LocalVisualStyle
 import com.prism.player.ui.theme.VisualStyle
 import com.prism.player.ui.theme.rememberPosterAmbient
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.Locale
 import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.shrinkHorizontally
@@ -485,9 +488,37 @@ fun MediaDetailScreen(
     val activeFilePath = selectedVersion?.filePath ?: selectedEpisode?.filePath ?: item.filePath
     val activeBitrateMbps = selectedVersion?.bitrateMbps ?: selectedEpisode?.bitrateMbps ?: item.bitrateMbps
 
+    val udfCacheRevision by com.prism.player.core.disc.UdfDiscCache.revision.collectAsState()
+    val cachedIsoHit by produceState(
+        initialValue = false,
+        selectedVersion?.server?.id,
+        selectedVersion?.item?.id,
+        selectedVersion?.mediaSourceId,
+        selectedEpisode?.id,
+        item.serverId,
+        item.id,
+        versionOptions.size,
+        udfCacheRevision
+    ) {
+        val srvId = selectedVersion?.server?.id ?: item.serverId
+        val targetId = selectedVersion?.item?.id ?: selectedEpisode?.id ?: item.id
+        val msId = selectedVersion?.mediaSourceId
+        val isSingleVersion = versionOptions.size <= 1
+        value = withContext(Dispatchers.IO) {
+            com.prism.player.core.disc.UdfDiscCache.hasCachedIso(
+                context = context,
+                serverId = srvId,
+                itemId = targetId,
+                mediaSourceId = msId,
+                isSingleVersion = isSingleVersion
+            )
+        }
+    }
+    val isEffectiveIso = activeSpecs?.isIso == true || cachedIsoHit
+
     // 完整读取媒体核心规格（分辨率 / 动态范围含 SDR / 色深 10bit / 视频编码 / 音频编码 / 声道），
     // 并隐藏自定义图标包里未配置的杂项标签（如未做图标的封装容器 MKV/MP4 等）
-    val coreHeaderBadges = remember(selectedVersion?.id, selectedEpisode?.id, item.id, activeSpecs, activeBadgePack, selectedVersion, activeStreams) {
+    val coreHeaderBadges = remember(selectedVersion?.id, selectedEpisode?.id, item.id, activeSpecs, activeBadgePack, selectedVersion, activeStreams, isEffectiveIso) {
         val isCustomIconPack = activeBadgePack.rules.any { it.iconUrl.isNotBlank() }
         val audioStreams = activeStreams.filter { it.type.equals("Audio", true) }
         val videoStreams = activeStreams.filter { it.type.equals("Video", true) }
@@ -502,6 +533,7 @@ fun MediaDetailScreen(
         val mono = BadgePackManager.isBuiltInFullSpecPack(activeBadgePack.id)
         val rawBadges = buildList {
             activeSpecs?.resolutionLabel?.let { add(it) }
+            if (isEffectiveIso) add("ISO")
             activeSpecs?.hdrLabel?.let { add(it) }
             val depth = activeSpecs?.bitDepth ?: run {
                 val vh = videoStreams.joinToString(" ") { it.displayTitle }.uppercase(Locale.US)
@@ -562,7 +594,7 @@ fun MediaDetailScreen(
                 mono && ("1.0" in chText || "MONO" in chText) -> add("1.0")
             }
             if ("REMUX" in source) add("REMUX")
-            if ("BLURAY" in source || "BLU-RAY" in source || activeSpecs?.isIso == true) add("Blu-ray")
+            if ("BLURAY" in source || "BLU-RAY" in source || isEffectiveIso) add("Blu-ray")
             if ("WEB-DL" in source || "WEBDL" in source) add("WEB-DL")
             if (mono) {
                 if ("WEBRIP" in source || "WEB-RIP" in source) add("WEBRip")
@@ -582,7 +614,7 @@ fun MediaDetailScreen(
         val coreKeep = setOf(
             "4K", "8K", "1080P", "720P", "FHD",
             "DV", "HDR10+", "HDR10", "HLG", "HDR", "SDR", "10BIT", "12BIT",
-            "HEVC", "AVC", "AV1", "VP9",
+            "HEVC", "AVC", "AV1", "VP9", "ISO",
             "ATMOS", "TRUEHD", "DTS-HD", "DTS", "DOLBY DIGITAL+", "DOLBY DIGITAL", "AAC", "FLAC", "OPUS",
             "7.1", "5.1", "2.0"
         )
@@ -3671,12 +3703,13 @@ private fun VersionTile(
         val isCustomIconPack = badgePack.rules.any { it.iconUrl.isNotBlank() }
         buildList {
             (v.techSpecs.resolutionLabel ?: versionBucketLabel(v)).takeIf { it.isNotBlank() }?.let { add(it) }
+            if (v.techSpecs.isIso) add("ISO")
             v.techSpecs.hdrLabel?.takeIf { it.isNotBlank() }?.let { add(it) }
             v.techSpecs.bitDepth?.takeIf { it >= 10 }?.let { add("${it}bit") }
             v.techSpecs.videoCodecLabel?.takeIf { it.isNotBlank() }?.let { add(it) }
             v.techSpecs.audioLabel?.takeIf { it.isNotBlank() }?.let { add(it) }
         }.distinct().filter { tag ->
-            !isCustomIconPack || BadgePackManager.hasIconRule(badgePack, tag) || tag in setOf("4K", "1080P", "720P", "HDR", "HDR10", "HDR10+", "DV", "SDR", "10bit", "HEVC", "AVC", "AV1")
+            !isCustomIconPack || BadgePackManager.hasIconRule(badgePack, tag) || tag in setOf("4K", "1080P", "720P", "HDR", "HDR10", "HDR10+", "DV", "SDR", "10bit", "HEVC", "AVC", "AV1", "ISO")
         }.take(5)
     }
     val audioCount = remember(v.id, v.streamDetails) { v.streamDetails.count { it.type.equals("Audio", true) } }

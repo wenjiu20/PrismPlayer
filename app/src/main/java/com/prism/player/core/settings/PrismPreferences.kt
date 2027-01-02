@@ -149,6 +149,7 @@ data class PrismSettings(
     val mpvSuperResMode: MpvSuperResMode = MpvSuperResMode.OFF,
     val mpvInterpolationMode: MpvInterpolationMode = MpvInterpolationMode.OFF,
     val defaultShowHud: Boolean = false,
+    val diagnosticLoggingEnabled: Boolean = false,
     val audioDownmixStereo: Boolean = true,
     val bufferSizeMb: Int = 150,
     val maxBufferDurationSec: Int = 30,
@@ -320,6 +321,7 @@ class PrismPreferences(context: Context) {
             put("mpvSuperResMode", s.mpvSuperResMode.name)
             put("mpvInterpolationMode", s.mpvInterpolationMode.name)
             put("defaultShowHud", s.defaultShowHud)
+            put("diagnosticLoggingEnabled", s.diagnosticLoggingEnabled)
             put("audioDownmixStereo", s.audioDownmixStereo)
             put("bufferSizeMb", s.bufferSizeMb)
             put("maxBufferDurationSec", s.maxBufferDurationSec)
@@ -477,6 +479,7 @@ class PrismPreferences(context: Context) {
             mpvSuperResMode = parseMpvSuperResMode(obj.optString("mpvSuperResMode", cur.mpvSuperResMode.name), cur.mpvSuperResMode),
             mpvInterpolationMode = parseMpvInterpolationMode(obj.optString("mpvInterpolationMode", cur.mpvInterpolationMode.name), cur.mpvInterpolationMode),
             defaultShowHud = obj.optBoolean("defaultShowHud", cur.defaultShowHud),
+            diagnosticLoggingEnabled = obj.optBoolean("diagnosticLoggingEnabled", cur.diagnosticLoggingEnabled),
             audioDownmixStereo = obj.optBoolean("audioDownmixStereo", cur.audioDownmixStereo),
             bufferSizeMb = obj.optInt("bufferSizeMb", cur.bufferSizeMb).coerceIn(32, 512),
             maxBufferDurationSec = obj.optInt("maxBufferDurationSec", cur.maxBufferDurationSec).coerceIn(10, 180),
@@ -677,6 +680,7 @@ class PrismPreferences(context: Context) {
             mpvSuperResMode = parseMpvSuperResMode(prefs.getString("mpv_super_res_mode", null), MpvSuperResMode.OFF),
             mpvInterpolationMode = parseMpvInterpolationMode(prefs.getString("mpv_interpolation_mode", null), MpvInterpolationMode.OFF),
             defaultShowHud = prefs.getBoolean("default_hud", false),
+            diagnosticLoggingEnabled = prefs.getBoolean("diagnostic_logging_enabled", false),
             audioDownmixStereo = prefs.getBoolean("audio_stereo", true),
             bufferSizeMb = prefs.getInt("buffer_size_mb", 150).coerceIn(32, 512),
             maxBufferDurationSec = prefs.getInt("max_buffer_duration_sec", 30).coerceIn(10, 180),
@@ -826,6 +830,7 @@ class PrismPreferences(context: Context) {
             .putString("mpv_super_res_mode", s.mpvSuperResMode.name)
             .putString("mpv_interpolation_mode", s.mpvInterpolationMode.name)
             .putBoolean("default_hud", s.defaultShowHud)
+            .putBoolean("diagnostic_logging_enabled", s.diagnosticLoggingEnabled)
             .putBoolean("audio_stereo", s.audioDownmixStereo)
             .putInt("buffer_size_mb", s.bufferSizeMb.coerceIn(32, 512))
             .putInt("max_buffer_duration_sec", s.maxBufferDurationSec.coerceIn(10, 180))

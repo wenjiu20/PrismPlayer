@@ -4061,6 +4061,7 @@ fun PlayerScreen(
                                         val versionTags = remember(ver.id, ver.techSpecs, resBadgePack) {
                                             val raw = buildList {
                                                 ver.techSpecs.resolutionLabel?.takeIf { it.isNotBlank() }?.let { add(it) }
+                                                if (ver.techSpecs.isIso) add("ISO")
                                                 ver.techSpecs.hdrLabel?.takeIf { it.isNotBlank() }?.let { add(it) }
                                                 ver.techSpecs.bitDepth?.takeIf { it >= 10 }?.let { add("${it}bit") }
                                                 ver.techSpecs.videoCodecLabel?.takeIf { it.isNotBlank() }?.let { add(it) }
@@ -4069,7 +4070,7 @@ fun PlayerScreen(
                                             val isCustom = resBadgePack.rules.any { it.iconUrl.isNotBlank() }
                                             if (isCustom) {
                                                 raw.filter { tag ->
-                                                    BadgePackManager.hasIconRule(resBadgePack, tag) || tag in setOf("4K", "1080P", "720P", "HDR", "HDR10", "HDR10+", "DV", "SDR", "10bit", "HEVC", "AVC", "AV1")
+                                                    BadgePackManager.hasIconRule(resBadgePack, tag) || tag in setOf("4K", "1080P", "720P", "HDR", "HDR10", "HDR10+", "DV", "SDR", "10bit", "HEVC", "AVC", "AV1", "ISO")
                                                 }.take(6)
                                             } else raw.take(6)
                                         }

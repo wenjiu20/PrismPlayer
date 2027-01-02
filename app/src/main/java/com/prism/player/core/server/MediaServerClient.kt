@@ -1384,13 +1384,21 @@ class MediaServerClient {
         var playbackSpecs: MediaTechSpecs? = null
         var playbackMbps: Double? = null
         var finalUrl = "${server.effectiveBaseUrl()}/Videos/${item.id}/stream?Static=true$msQuery&api_key=${server.accessToken}"
-        // 双重识别线索①：techSpecs / 文件名 / 服务器 MediaSources 的 Container + Path
-        var containerHint = item.techSpecs?.container.orEmpty()
-        var pathHint = item.filePath.orEmpty()
+        // 双重识别线索①：优先使用目标版本自身的元数据，避免多版本条目下外层字段串味
+        val matchedVersion = if (!preferredMediaSourceId.isNullOrBlank()) {
+            item.mediaVersions.firstOrNull { it.mediaSourceId == preferredMediaSourceId }
+        } else {
+            null
+        }
+        val canFallbackOuter = matchedVersion == null && item.mediaVersions.size <= 1
+        var containerHint = matchedVersion?.techSpecs?.container
+            ?: if (canFallbackOuter) item.techSpecs?.container.orEmpty() else ""
+        var pathHint = matchedVersion?.filePath
+            ?: if (canFallbackOuter) item.filePath.orEmpty() else ""
         var defaultAudioCodecHint = extractDefaultAudioCodecHint(item)
         var isIso = com.prism.player.core.disc.IsoMagicProbe.looksLikeDiscByMetadata(
-            isIsoHint = item.techSpecs?.isIso == true,
-            displayName = item.name,
+            isIsoHint = matchedVersion?.techSpecs?.isIso == true || (canFallbackOuter && item.techSpecs?.isIso == true),
+            displayName = matchedVersion?.versionName ?: item.name,
             uri = "",
             containerHint = containerHint,
             pathHint = pathHint
@@ -1480,15 +1488,26 @@ class MediaServerClient {
                     val picked = defaultAudio.ifBlank { firstAudio }
                     if (picked.isNotBlank()) defaultAudioCodecHint = picked
                 }
-                if (com.prism.player.core.disc.IsoMagicProbe.looksLikeDiscByMetadata(
-                        isIsoHint = isIso,
-                        displayName = item.name,
-                        uri = "",
-                        containerHint = containerHint,
-                        pathHint = pathHint
-                    )
-                ) {
-                    isIso = true
+                val msKind = com.prism.player.core.disc.IsoMagicProbe.detectDiscKind(
+                    container = container,
+                    path = path,
+                    name = ms.optString("Name"),
+                    videoType = ms.optString("VideoType"),
+                    isoType = ms.optString("IsoType")
+                )
+                isIso = when {
+                    msKind == com.prism.player.core.disc.DiscKind.BD_ISO -> true
+                    msKind == com.prism.player.core.disc.DiscKind.NONE && sources.length() == 1 ->
+                        item.techSpecs?.isIso == true && !com.prism.player.core.disc.IsoMagicProbe.isDefinitelyNonDiscContainer(
+                            containerHint = containerHint,
+                            pathHint = pathHint,
+                            displayName = ms.optString("Name"),
+                            uri = ""
+                        )
+                    else -> false
+                }
+                if (msKind == com.prism.player.core.disc.DiscKind.DVD_ISO && containerHint.isBlank()) {
+                    containerHint = "dvd-iso"
                 }
 
                 val isDirectStatic = directStreamUrl != null &&
@@ -2143,6 +2162,7 @@ class MediaServerClient {
     private fun parseAllMediaVersions(server: MediaServerConfig, itemBase: MediaItem, o: JSONObject): List<MediaVersionOption> {
         val sources = o.optJSONArray("MediaSources") ?: return emptyList()
         if (sources.length() == 0) return emptyList()
+        val isSingleSource = sources.length() == 1
         return buildList {
             for (idx in 0 until sources.length()) {
                 val ms = sources.optJSONObject(idx) ?: continue
@@ -2150,8 +2170,8 @@ class MediaServerClient {
                 val msName = ms.optString("Name").ifBlank { itemBase.name }
                 val sizeBytes = ms.optLong("Size", 0L).coerceAtLeast(0L)
                 val bitrateMbps = ms.optLong("Bitrate", 0L).takeIf { it > 0L }?.let { it / 1_000_000.0 }
-                val path = ms.optString("Path").takeIf { it.isNotBlank() } ?: itemBase.filePath
-                val specs = parseTechSpecsForMediaSource(ms)
+                val path = ms.optString("Path").takeIf { it.isNotBlank() } ?: if (isSingleSource) itemBase.filePath else null
+                val specs = parseTechSpecsForMediaSource(ms, outerItem = if (isSingleSource) o else null)
                 val details = parseStreamDetailsArray(ms.optJSONArray("MediaStreams"))
                 add(
                     MediaVersionOption(
@@ -2252,16 +2272,27 @@ class MediaServerClient {
         }
     }
 
-    private fun parseTechSpecsForMediaSource(ms: JSONObject): MediaTechSpecs {
+    private fun parseTechSpecsForMediaSource(ms: JSONObject, outerItem: JSONObject? = null): MediaTechSpecs {
         val container = ms.optString("Container").takeIf { it.isNotBlank() }
         val path = ms.optString("Path").orEmpty()
+        val msName = ms.optString("Name").orEmpty()
+        val videoType = ms.optString("VideoType").ifBlank { outerItem?.optString("VideoType").orEmpty() }
+        val isoType = ms.optString("IsoType").ifBlank { outerItem?.optString("IsoType").orEmpty() }
+        val outerPath = outerItem?.optString("Path").orEmpty()
         val sizeBytes = ms.optLong("Size", 0L)
         val fileSizeLabel = if (sizeBytes > 0L) {
             val gb = sizeBytes / (1024.0 * 1024.0 * 1024.0)
             if (gb >= 1.0) String.format(Locale.US, "%.2fG", gb)
             else String.format(Locale.US, "%.0fMB", sizeBytes / (1024.0 * 1024.0))
         } else null
-        val isIso = container.equals("iso", ignoreCase = true) || path.lowercase(Locale.US).endsWith(".iso")
+        val isIso = com.prism.player.core.disc.IsoMagicProbe.detectIsIsoMetadata(
+            container = container,
+            path = path,
+            name = msName,
+            videoType = videoType,
+            isoType = isoType,
+            fallbackPath = outerPath
+        )
 
         val streams = ms.optJSONArray("MediaStreams")
         var resolutionLabel: String? = null
@@ -2367,7 +2398,15 @@ class MediaServerClient {
             if (gb >= 1.0) String.format(Locale.US, "%.2fG", gb)
             else String.format(Locale.US, "%.0fMB", sizeBytes / (1024.0 * 1024.0))
         } else null
-        val isIso = container.equals("iso", ignoreCase = true) || path.lowercase(Locale.US).endsWith(".iso")
+        val singleSource = sources == null || sources.length() <= 1
+        val isIso = com.prism.player.core.disc.IsoMagicProbe.detectIsIsoMetadata(
+            container = container,
+            path = path,
+            name = ms?.optString("Name"),
+            videoType = ms?.optString("VideoType").orEmpty().ifBlank { if (singleSource) o.optString("VideoType") else "" },
+            isoType = ms?.optString("IsoType").orEmpty().ifBlank { if (singleSource) o.optString("IsoType") else "" },
+            fallbackPath = if (singleSource) o.optString("Path") else ""
+        )
 
         val streams = ms?.optJSONArray("MediaStreams") ?: o.optJSONArray("MediaStreams")
         var resolutionLabel: String? = null

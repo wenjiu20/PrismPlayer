@@ -2810,6 +2810,7 @@ class MpvPlaybackEngine : PlaybackEngine {
     }
 
     private fun addLog(level: String, prefix: String, text: String) {
+        if (!PrismDiagLog.isEnabled && !level.equals("error", true) && !level.equals("fatal", true)) return
         val entry = EngineLogLine(level = level, prefix = prefix, text = text)
         val emitNow = level == "error" || level == "warn"
         var snapshot: List<EngineLogLine>? = null

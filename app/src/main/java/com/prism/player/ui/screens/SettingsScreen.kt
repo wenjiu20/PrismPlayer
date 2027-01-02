@@ -2475,10 +2475,23 @@ private fun SettingsSubPage(
                             renderConfig = renderConfig,
                             capabilities = capabilities,
                             logs = logs,
+                            diagnosticLoggingEnabled = settings.diagnosticLoggingEnabled,
+                            onToggleDiagnosticLogging = { enabled ->
+                                onUpdateSettings { it.copy(diagnosticLoggingEnabled = enabled) }
+                                com.prism.player.core.player.PrismDiagLog.setEnabled(
+                                    enabled,
+                                    deleteExistingWhenDisabled = !enabled
+                                )
+                                StartupHistory.setEnabled(enabled)
+                                if (!enabled) onClearLogs()
+                            },
                             onSelectEngine = onSelectEngine,
                             onUpdateRenderConfig = onUpdateRenderConfig,
                             onOpenSource = onOpenSource,
-                            onClearLogs = onClearLogs
+                            onClearLogs = {
+                                onClearLogs()
+                                com.prism.player.core.player.PrismDiagLog.clear()
+                            }
                         )
                     }
                 }
@@ -2496,6 +2509,8 @@ private fun DiagnosticsLabContent(
     renderConfig: PlaybackRenderConfig,
     capabilities: EngineCapabilities,
     logs: List<EngineLogLine>,
+    diagnosticLoggingEnabled: Boolean,
+    onToggleDiagnosticLogging: (Boolean) -> Unit,
     onSelectEngine: (EngineType) -> Unit,
     onUpdateRenderConfig: (PlaybackRenderConfig) -> Unit,
     onOpenSource: (MediaSource) -> Unit,
@@ -2531,11 +2546,24 @@ private fun DiagnosticsLabContent(
     }
 
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        SettingsCard("诊断日志收集") {
+            SettingSwitchRow(
+                title = "收集诊断日志与起播耗时",
+                subtitle = "默认关闭，避免日常观看持续写盘占空间；开启后记录本地日志、起播首帧探测与内核实时日志，关闭时自动清理",
+                checked = diagnosticLoggingEnabled,
+                onCheckedChange = onToggleDiagnosticLogging
+            )
+        }
+
         SettingsCard("起播首帧探测") {
             val startupReports by StartupHistory.reports.collectAsState()
             if (startupReports.isEmpty()) {
                 Text(
-                    "暂无记录：播放任意片源后，这里会显示从点击到首帧的分阶段耗时（最多保留最近 10 次）。",
+                    if (!diagnosticLoggingEnabled) {
+                        "未开启收集：请先打开上方「收集诊断日志与起播耗时」开关，再播放片源查看分阶段耗时。"
+                    } else {
+                        "暂无记录：播放任意片源后，这里会显示从点击到首帧的分阶段耗时（最多保留最近 10 次）。"
+                    },
                     color = textSecondary,
                     fontSize = 12.sp
                 )

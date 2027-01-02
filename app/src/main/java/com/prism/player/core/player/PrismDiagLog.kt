@@ -23,6 +23,10 @@ object PrismDiagLog {
     @Volatile
     private var logFile: File? = null
 
+    @Volatile
+    var isEnabled: Boolean = false
+        private set
+
     private val writerExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "PrismDiagLog").apply {
             isDaemon = true
@@ -33,23 +37,53 @@ object PrismDiagLog {
     private val lock = Any()
     private val timeFmt = SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US)
 
-    fun init(context: Context) {
+    fun init(context: Context, enabled: Boolean = false) {
         val dir = runCatching { context.getExternalFilesDir(null) }.getOrNull() ?: context.filesDir
+        logFile = File(dir, "prism_diag.log")
+        isEnabled = enabled
+        if (enabled) {
+            runCatching {
+                dir.mkdirs()
+                log("APP", "=== PrismDiagLog initialized ===")
+            }
+        }
+    }
+
+    fun setEnabled(enabled: Boolean, deleteExistingWhenDisabled: Boolean = false) {
+        val wasEnabled = isEnabled
+        isEnabled = enabled
+        if (enabled && !wasEnabled) {
+            runCatching {
+                logFile?.parentFile?.mkdirs()
+                log("APP", "=== PrismDiagLog enabled ===")
+            }
+        } else if (!enabled && deleteExistingWhenDisabled) {
+            clear()
+        }
+    }
+
+    fun clear() {
+        val target = logFile ?: return
         runCatching {
-            dir.mkdirs()
-            logFile = File(dir, "prism_diag.log")
-            log("APP", "=== PrismDiagLog initialized ===")
+            writerExecutor.execute {
+                runCatching {
+                    if (target.exists()) target.delete()
+                }
+            }
         }
     }
 
     fun log(tag: String, msg: String) {
+        if (!isEnabled) return
         val target = logFile ?: return
         val safeMsg = redact(msg)
         val ts = synchronized(lock) { timeFmt.format(Date()) }
         val line = "$ts [$tag] $safeMsg\n"
         runCatching {
             writerExecutor.execute {
+                if (!isEnabled) return@execute
                 runCatching {
+                    target.parentFile?.mkdirs()
                     if (target.exists() && target.length() > MAX_FILE_BYTES) {
                         val bytes = target.readBytes()
                         val start = (bytes.size - KEEP_TAIL_BYTES.toInt()).coerceAtLeast(0)
